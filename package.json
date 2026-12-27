@@ -1,0 +1,22 @@
+{
+  "name": "napoli-ui",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "build": "node scripts/build-frontend.mjs",
+    "watch": "node scripts/build-frontend.mjs --watch",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/barlow": "^6.0.0",
+    "lucide": "^1.96.0",
+    "monaco-editor": "^0.55.1",
+    "monaco-yaml": "^5.5.1",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.188.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}

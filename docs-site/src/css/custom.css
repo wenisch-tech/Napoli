@@ -1,0 +1,35 @@
+/* The colours and type of the application: ink blue, no gradients. */
+@import '@fontsource/barlow/400.css';
+@import '@fontsource/barlow/500.css';
+@import '@fontsource/barlow/600.css';
+@import '@fontsource/barlow/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+
+:root {
+  --ifm-font-family-base: Barlow, system-ui, sans-serif;
+  --ifm-font-family-monospace: 'JetBrains Mono', ui-monospace, monospace;
+  --ifm-color-primary: #173f66;
+  --ifm-color-primary-dark: #15395c;
+  --ifm-color-primary-darker: #143657;
+  --ifm-color-primary-darkest: #102c47;
+  --ifm-color-primary-light: #194570;
+  --ifm-color-primary-lighter: #1a4875;
+  --ifm-color-primary-lightest: #1f5489;
+  --ifm-code-font-size: 88%;
+}
+
+html[data-theme='dark'] {
+  --ifm-color-primary: #6aaae8;
+  --ifm-color-primary-dark: #509ce4;
+  --ifm-color-primary-darker: #4395e2;
+  --ifm-color-primary-darkest: #2180da;
+  --ifm-color-primary-light: #84b8ec;
+  --ifm-color-primary-lighter: #91bfee;
+  --ifm-color-primary-lightest: #b7d5f4;
+  --ifm-background-color: #0f1720;
+  --ifm-background-surface-color: #16202b;
+  --ifm-navbar-background-color: #132539;
+  --ifm-footer-background-color: #16202b;
+}
+
+.markdown img { border-radius: 6px; border: 1px solid var(--ifm-color-emphasis-300); }

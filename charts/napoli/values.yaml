@@ -1,0 +1,77 @@
+image:
+  repository: ghcr.io/wenisch-tech/napoli
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# The cluster Napoli runs in, offered on the sign-in page. People still sign in with their own
+# credentials; Napoli's service account has no permissions and its token is not mounted.
+inCluster:
+  enabled: true
+  name: This cluster
+  apiUrl: https://kubernetes.default.svc
+
+# Further clusters offered on the sign-in page.
+clusters: []
+#  - id: production
+#    name: Production
+#    apiUrl: https://api.example.com:6443
+#    caData: ""   # base64, as in certificate-authority-data
+
+config:
+  # Lets people sign in to API servers that are not listed above. Napoli then connects to whatever
+  # address they enter, so leave this off unless you need it.
+  allowCustomClusters: false
+  # Lets people skip TLS verification for such a server.
+  allowInsecureSkipTls: false
+  # Address ranges that do not count as "the internet", in addition to the private ranges.
+  internalCidrs: []
+  sessionTimeout: 30m
+  # Set to false only if you serve Napoli over plain HTTP on something other than localhost.
+  secureCookies: true
+
+# The assistant: a chat that can read what the signed-in person can read and propose network policies,
+# which they accept or deny. It talks to an OpenAI-compatible endpoint, so what it looks up (names,
+# labels, IP addresses and policies) is sent there.
+assistant:
+  # The endpoint to use, for example https://api.example.com/v1, and the model, which must be able to
+  # call tools. Plain http is accepted for private addresses only. Empty: no assistant.
+  baseUrl: ""
+  model: ""
+  # Name of an existing Secret with the endpoint's key under "apiKey". Empty if none is needed.
+  existingSecret: ""
+  # Lets people enter their own endpoint. Napoli then sends cluster information to whatever address
+  # they name, so leave this off unless you want that.
+  allowCustomEndpoints: false
+
+# Further environment variables, in the form used by a Pod spec.
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: napoli.example.com
+  # Name of a TLS secret for the host.
+  tlsSecret: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 384Mi
+  limits:
+    memory: 1Gi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

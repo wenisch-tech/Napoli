@@ -1,0 +1,13 @@
+/.ada/
+target/
+node_modules/
+/node/
+*.log
+.idea/
+*.iml
+/.impeccable/
+PRODUCT.md
+DESIGN.md
+docs-site/.docusaurus/
+docs-site/build*/
+/.demo/

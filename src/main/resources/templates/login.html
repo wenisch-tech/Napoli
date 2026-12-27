@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in · Napoli</title>
+    <link rel="icon" th:href="@{/favicon.svg}" type="image/svg+xml">
+    <script th:src="@{/assets/theme.js}"></script>
+    <link rel="stylesheet" th:href="@{/assets/napoli.css}">
+</head>
+<body class="login-page">
+<main id="login"></main>
+<noscript><p>Napoli needs JavaScript.</p></noscript>
+<script type="module" th:src="@{/assets/login.js}"></script>
+</body>
+</html>

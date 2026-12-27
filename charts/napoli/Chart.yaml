@@ -1,0 +1,33 @@
+apiVersion: v2
+name: napoli
+description: See and shape network traffic in Kubernetes and OpenShift
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - kubernetes
+  - openshift
+  - networkpolicy
+home: https://github.com/wenisch-tech/Napoli
+sources:
+  - https://github.com/wenisch-tech/Napoli
+maintainers:
+  - name: JFWenisch
+    url: https://github.com/JFWenisch
+annotations:
+  artifacthub.io/category: security
+  artifacthub.io/license: AGPL-3.0
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/signKey: |
+    fingerprint: keyless (Sigstore/Cosign via GitHub Actions OIDC)
+    url: https://github.com/wenisch-tech/Napoli/actions
+  artifacthub.io/images: |
+    - name: napoli
+      image: ghcr.io/wenisch-tech/napoli:latest
+  artifacthub.io/links: |
+    - name: GitHub Repository
+      url: https://github.com/wenisch-tech/Napoli
+    - name: Changelog
+      url: https://github.com/wenisch-tech/Napoli/blob/main/CHANGELOG.md
+    - name: Container Registry
+      url: https://github.com/wenisch-tech/Napoli/pkgs/container/napoli

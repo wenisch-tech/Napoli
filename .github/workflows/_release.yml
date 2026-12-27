@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      changelog:
+        required: true
+        type: string
+      image:
+        required: true
+        type: string
+      digest:
+        required: false
+        type: string
+        default: ''
+
+# Commit messages reach the changelog, so it is only ever passed to scripts as an environment variable.
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+      id-token: write
+
+    steps:
+      - name: Check the chart publishing token
+        env:
+          GH_TOKEN: ${{ secrets.GITHUBTOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The secret GITHUBTOKEN is missing. It needs write access to wenisch-tech/helm-charts."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Update CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          IMAGE: ${{ inputs.image }}:${{ inputs.version }}
+          CHANGES: ${{ inputs.changelog }}
+        run: |
+          set -euo pipefail
+          date="$(date -u +%Y-%m-%d)"
+
+          {
+            echo "## ${TAG} - ${date}"
+            echo
+            printf '%s\n' "$CHANGES"
+            echo
+            echo "Docker image: ${IMAGE}"
+            echo
+          } > .release_entry.md
+
+          if [ -f CHANGELOG.md ]; then
+            {
+              head -n 1 CHANGELOG.md
+              echo
+              cat .release_entry.md
+              tail -n +2 CHANGELOG.md
+            } > CHANGELOG.new.md
+            mv CHANGELOG.new.md CHANGELOG.md
+          else
+            {
+              echo "# Changelog"
+              echo
+              cat .release_entry.md
+            } > CHANGELOG.md
+          fi
+
+      - name: Set Maven version
+        run: mvn -B versions:set -DnewVersion=${{ inputs.version }} -DgenerateBackupPoms=false
+
+      - name: Update Helm chart version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          # The image tag follows appVersion, so values.yaml stays as written.
+          yq eval ".appVersion = \"$version\"" -i charts/napoli/Chart.yaml
+          yq eval ".version = \"$version\"" -i charts/napoli/Chart.yaml
+
+      - name: Generate Helm values schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm plugin install https://github.com/karuppiah7890/helm-schema-gen.git
+          helm schema-gen charts/napoli/values.yaml > charts/napoli/values.schema.json
+          helm lint charts/napoli
+
+      - name: Commit release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pom.xml CHANGELOG.md charts/napoli/Chart.yaml charts/napoli/values.schema.json
+          git commit -m "chore(release): ${{ inputs.tag }} [skip ci]" || exit 0
+          git push
+
+      - name: Package Helm chart
+        run: helm package charts/napoli/ --destination ./release
+
+      - name: Generate application SBOM (CycloneDX)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./release
+          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
+            -DoutputFormat=all \
+            -DoutputName="napoli-${{ inputs.version }}-sbom" \
+            -DoutputDirectory=./release
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+
+      - name: Sign Helm chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          tgz=$(ls ./release/*.tgz | head -1)
+          cosign sign-blob --yes "$tgz" --bundle "${tgz}.cosign.bundle"
+
+      - name: Upload Helm chart artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: helm-chart
+          path: |
+            ./release/*.tgz
+            ./release/*.cosign.bundle
+            ./release/*-sbom.json
+            ./release/*-sbom.xml
+
+      - name: Publish Helm chart to charts repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUBTOKEN }}
+        run: |
+          git clone https://$GH_TOKEN@github.com/wenisch-tech/helm-charts.git charts-repo
+          mkdir -p charts-repo/napoli
+          cp ./release/*.tgz charts-repo/napoli/
+          cp ./release/*.cosign.bundle charts-repo/napoli/ 2>/dev/null || true
+          cd charts-repo
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add .
+          git commit -m "Add Napoli helm chart in version ${{ inputs.version }}" || echo "No chart changes to commit"
+          git push origin main
+
+      - name: Download Docker attestation bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-attestation-bundle
+          path: ./release
+
+      - name: Write release notes
+        shell: bash
+        env:
+          CHANGES: ${{ inputs.changelog }}
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          identity="--certificate-identity-regexp=\"https://github.com/${GITHUB_REPOSITORY}\""
+          issuer="--certificate-oidc-issuer=\"https://token.actions.githubusercontent.com\""
+          {
+            printf '%s\n' "$CHANGES"
+            echo
+            echo '## Docker image'
+            echo '```'
+            echo "${IMAGE}:${VERSION}"
+            echo "${IMAGE}@${DIGEST}"
+            echo '```'
+            echo
+            echo '## Helm chart'
+            echo '```bash'
+            echo 'helm repo add wenisch-tech https://charts.wenisch.tech'
+            echo "helm install napoli wenisch-tech/napoli --version ${VERSION} --namespace napoli --create-namespace"
+            echo '```'
+            echo
+            echo '## SBOM'
+            echo "A CycloneDX SBOM is attached: \`napoli-${VERSION}-sbom.json\` and \`.xml\`."
+            echo
+            echo '## Signatures'
+            echo 'Image and chart are signed with [Sigstore Cosign](https://docs.sigstore.dev/cosign/overview/), keyless through GitHub Actions OIDC.'
+            echo 'The image also has a [SLSA provenance attestation](https://slsa.dev/provenance).'
+            echo
+            echo '```bash'
+            echo "cosign verify ${IMAGE}@${DIGEST} ${identity} ${issuer}"
+            echo "cosign verify-blob napoli-${VERSION}.tgz --bundle napoli-${VERSION}.tgz.cosign.bundle ${identity} ${issuer}"
+            echo "gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+          } > release-notes.md
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          body_path: release-notes.md
+          files: |
+            ./release/docker-image-attestation.bundle.json
+            ./release/*.tgz
+            ./release/*.cosign.bundle
+            ./release/*-sbom.json
+            ./release/*-sbom.xml

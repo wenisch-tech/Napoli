@@ -1,0 +1,155 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "napoli.fullname" . }}
+  labels:
+    {{- include "napoli.labels" . | nindent 4 }}
+spec:
+  # Sessions, and the credentials in them, live in memory: there can be only one instance.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "napoli.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "napoli.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "napoli.fullname" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: napoli
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: NAPOLI_CLUSTERS_ALLOW_CUSTOM
+              value: {{ .Values.config.allowCustomClusters | quote }}
+            - name: NAPOLI_CLUSTERS_ALLOWINSECURESKIPTLS
+              value: {{ .Values.config.allowInsecureSkipTls | quote }}
+            - name: NAPOLI_ASSISTANT_ALLOW_CUSTOM
+              value: {{ .Values.assistant.allowCustomEndpoints | quote }}
+            {{- with .Values.assistant.baseUrl }}
+            - name: NAPOLI_ASSISTANT_BASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.assistant.model }}
+            - name: NAPOLI_ASSISTANT_MODEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.assistant.existingSecret }}
+            - name: NAPOLI_ASSISTANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: apiKey
+            {{- end }}
+            - name: NAPOLI_SESSION_TIMEOUT
+              value: {{ .Values.config.sessionTimeout | quote }}
+            - name: SERVER_SERVLET_SESSION_COOKIE_SECURE
+              value: {{ .Values.config.secureCookies | quote }}
+            {{- if .Values.ingress.enabled }}
+            - name: SERVER_FORWARD_HEADERS_STRATEGY
+              value: native
+            {{- end }}
+            {{- range $i, $cidr := .Values.config.internalCidrs }}
+            - name: NAPOLI_INTERNALCIDRS_{{ $i }}
+              value: {{ $cidr | quote }}
+            {{- end }}
+            {{- $offset := 0 }}
+            {{- if .Values.inCluster.enabled }}
+            {{- $offset = 1 }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_0_ID
+              value: in-cluster
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_0_NAME
+              value: {{ .Values.inCluster.name | quote }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_0_APIURL
+              value: {{ .Values.inCluster.apiUrl | quote }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_0_CAFILE
+              value: /var/run/napoli/cluster-ca/ca.crt
+            {{- end }}
+            {{- range $i, $cluster := .Values.clusters }}
+            {{- $n := add $i $offset }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_{{ $n }}_ID
+              value: {{ required "every cluster needs an id" $cluster.id | quote }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_{{ $n }}_NAME
+              value: {{ $cluster.name | default $cluster.id | quote }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_{{ $n }}_APIURL
+              value: {{ required "every cluster needs an apiUrl" $cluster.apiUrl | quote }}
+            {{- with $cluster.caData }}
+            - name: NAPOLI_CLUSTERS_DEFINITIONS_{{ $n }}_CADATA
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.inCluster.enabled }}
+            - name: cluster-ca
+              mountPath: /var/run/napoli/cluster-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.inCluster.enabled }}
+        # The public CA of this cluster, which Kubernetes publishes in every namespace.
+        - name: cluster-ca
+          configMap:
+            name: kube-root-ca.crt
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
