@@ -3,7 +3,8 @@ import { h, icon, replace } from './dom';
 import { matchesText } from './filter';
 import { kindIcon, kindOf } from './icons';
 import { badge, STATE_LABEL } from './states';
-import type { Focus, Link, Neighbour, State } from './types';
+import type { Focus, Link, Neighbour, Overview, State } from './types';
+import { wayList } from './waychain';
 
 export interface Crumb { id: string; name: string }
 
@@ -22,7 +23,7 @@ const ORDER: State[] = ['BLOCKED', 'UNKNOWN', 'LIMITED', 'ALLOWED'];
 export const TYPE_LABEL: Record<Focus['type'], string> = {
   workload: 'Workload',
   namespace: 'Namespace',
-  gateway: 'Gateway',
+  gateway: 'On a way in',
   internet: 'Outside the cluster'
 };
 
@@ -68,7 +69,7 @@ export class FocusView {
     replace(this.element, crumbs(trail, this.handlers.back, root), h('p', { class: 'muted', role: 'status' }, text));
   }
 
-  show(focus: Focus, trail: Crumb[], root: string): void {
+  show(focus: Focus, overview: Overview | null, trail: Crumb[], root: string): void {
     if (focus.id !== this.current) {
       this.showBlocked.in = this.showBlocked.out = false;
       this.element.scrollTop = 0;
@@ -82,7 +83,8 @@ export class FocusView {
         focus.type === 'workload' ? ` in ${focus.namespace}` : ''));
     this.columns = h('div', { class: 'columns' },
       this.column(focus, 'in'), subject, this.column(focus, 'out'));
-    replace(this.element, crumbs(trail, this.handlers.back, root), this.columns);
+    replace(this.element, crumbs(trail, this.handlers.back, root), this.columns,
+      wayList(focus.ways, overview, this.handlers.focus) || '');
     this.observer.observe(this.columns);
     this.filter(this.query);
   }

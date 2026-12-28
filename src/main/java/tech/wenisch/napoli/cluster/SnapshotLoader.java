@@ -2,6 +2,7 @@ package tech.wenisch.napoli.cluster;
 
 import org.springframework.stereotype.Component;
 import tech.wenisch.napoli.model.ClusterSnapshot;
+import tech.wenisch.napoli.model.Coverage;
 import tech.wenisch.napoli.model.PolicyKind;
 import tech.wenisch.napoli.model.SnapshotBuilder;
 import tools.jackson.core.JacksonException;
@@ -33,30 +34,43 @@ public class SnapshotLoader {
     private static final JsonMapper JSON = new JsonMapper();
     private static final Pattern NAMESPACE_NAME = Pattern.compile("[a-z0-9]([-a-z0-9]*[a-z0-9])?");
 
-    /** @param policy the kind to report as unreadable when listing fails; null for non-policy resources */
+    /**
+     * @param policy the kind to report as unreadable when listing fails; null for non-policy resources
+     * @param source what to report as missing from the ways in when listing fails, or null
+     */
     private record Resource(List<String> groups, List<String> versions, String plural, String kind,
-                            boolean namespaced, PolicyKind policy) {
+                            boolean namespaced, PolicyKind policy, Coverage.Source source) {
     }
 
     private static Resource resource(String group, String versions, String plural, String kind, boolean namespaced,
                                      PolicyKind policy) {
-        return new Resource(List.of(group), List.of(versions.split(",")), plural, kind, namespaced, policy);
+        return new Resource(List.of(group), List.of(versions.split(",")), plural, kind, namespaced, policy, null);
+    }
+
+    private static Resource way(String group, String versions, String plural, String kind, Coverage.Source source) {
+        return new Resource(List.of(group), List.of(versions.split(",")), plural, kind, true, null, source);
     }
 
     private static Resource calico(String plural, String kind, boolean namespaced, PolicyKind policy) {
         return new Resource(List.of("projectcalico.org", "crd.projectcalico.org"), List.of("v3", "v1"), plural, kind,
-                namespaced, policy);
+                namespaced, policy, null);
     }
 
     private static final List<Resource> RESOURCES = List.of(
-            resource("", "v1", "pods", "Pod", true, null),
-            resource("", "v1", "services", "Service", true, null),
+            way("", "v1", "pods", "Pod", Coverage.Source.PODS),
+            way("", "v1", "services", "Service", Coverage.Source.SERVICES),
             resource("", "v1", "nodes", "Node", false, null),
             resource("discovery.k8s.io", "v1", "endpointslices", "EndpointSlice", true, null),
-            resource("networking.k8s.io", "v1", "ingresses", "Ingress", true, null),
+            way("networking.k8s.io", "v1", "ingresses", "Ingress", Coverage.Source.INGRESSES),
             resource("networking.k8s.io", "v1", "ingressclasses", "IngressClass", false, null),
-            resource("route.openshift.io", "v1", "routes", "Route", true, null),
-            resource("gateway.networking.k8s.io", "v1,v1beta1", "httproutes", "HTTPRoute", true, null),
+            way("route.openshift.io", "v1", "routes", "Route", Coverage.Source.ROUTES),
+            way("gateway.networking.k8s.io", "v1,v1beta1", "gateways", "Gateway", Coverage.Source.GATEWAYS),
+            resource("gateway.networking.k8s.io", "v1,v1beta1", "gatewayclasses", "GatewayClass", false, null),
+            way("gateway.networking.k8s.io", "v1,v1beta1", "httproutes", "HTTPRoute", Coverage.Source.GATEWAY_ROUTES),
+            way("gateway.networking.k8s.io", "v1,v1alpha2", "grpcroutes", "GRPCRoute", Coverage.Source.GATEWAY_ROUTES),
+            way("gateway.networking.k8s.io", "v1,v1alpha3,v1alpha2", "tlsroutes", "TLSRoute",
+                    Coverage.Source.GATEWAY_ROUTES),
+            way("gateway.networking.k8s.io", "v1,v1alpha2", "tcproutes", "TCPRoute", Coverage.Source.GATEWAY_ROUTES),
             resource("networking.k8s.io", "v1", "networkpolicies", "NetworkPolicy", true, PolicyKind.NETWORK_POLICY),
             resource("policy.networking.k8s.io", "v1alpha1", "adminnetworkpolicies", "AdminNetworkPolicy", false,
                     PolicyKind.ADMIN_NETWORK_POLICY),
@@ -199,13 +213,21 @@ public class SnapshotLoader {
             if (resource.policy() != null) {
                 builder.unreadable(resource.policy());
             }
+            if (resource.source() != null) {
+                builder.missing(resource.source());
+            }
             return;
         }
         for (String namespace : namespaces) {
             int inNamespace = list(api, root + "/namespaces/" + namespace + "/" + resource.plural(),
                     item -> builder.add(apiVersion, resource.kind(), item));
-            if (inNamespace != 200 && inNamespace != 404 && resource.policy() != null) {
-                builder.unreadable(resource.policy(), namespace);
+            if (inNamespace != 200 && inNamespace != 404) {
+                if (resource.policy() != null) {
+                    builder.unreadable(resource.policy(), namespace);
+                }
+                if (resource.source() != null) {
+                    builder.missing(resource.source(), namespace);
+                }
             }
         }
         // Namespaces outside the visible set may hold policies too.

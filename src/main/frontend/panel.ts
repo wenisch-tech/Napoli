@@ -4,6 +4,8 @@ import { h, icon, replace } from './dom';
 import { TYPE_LABEL } from './focus';
 import { kindIcon, kindOf } from './icons';
 import { namespaceOf, podId, podName, workloadOf } from './ids';
+import { fromInternet, wayList } from './waychain';
+import { LEVEL_NAME, stepName, TAG_HELP, tagWords } from './ways';
 import { badge, STATE_LABEL } from './states';
 import type {
   Explanation, Focus, Line, Link, NamespaceDetail, NamespaceSummary, Overview, PolicyRef, Side, State
@@ -27,10 +29,10 @@ const WALLS = { NONE: 'No workload restricted', SOME: 'Some workloads restricted
 
 /** "w:ns/Kind/name" and friends, in words. */
 export function nameOf(id: string, overview: Overview | null): string {
-  if (id === 'internet') return 'Internet';
+  if (id === 'internet') return 'Outside';
   if (id.startsWith('ns:')) return id.slice(3);
   if (id.startsWith('w:')) return id.slice(2).split('/').pop()!;
-  return overview?.gateways.find(g => g.id === id)?.name ?? id.replace(/^gw:(svc:)?/, '');
+  return overview?.gateways.find(g => g.id === id)?.name ?? id.slice(Math.max(id.lastIndexOf(':'), id.lastIndexOf('/')) + 1);
 }
 
 /** The right-hand column: facts about the selection, the reasons behind a verdict, or a manifest. */
@@ -61,9 +63,10 @@ export class Panel {
       h('section', {}, h('h3', {}, title), this.names(namespaces.filter(test).map(n => `ns:${n.name}`)));
     this.render(
       h('div', { class: 'head' }, h('h2', {}, 'This cluster'),
-        h('p', { class: 'muted' }, 'Select a room, a workload or a gateway to see who can reach it and why. These lists show what policy permits, not observed traffic.')),
-      list('Reachable from the internet', n => n.internetIn !== null && n.internetIn !== 'BLOCKED'),
-      list('Can reach the internet', n => n.pods > 0 && n.internetOut !== 'BLOCKED'),
+        h('p', { class: 'muted' }, 'Select a namespace, a workload or anything on a way in to see who can reach it and why. These lists show what policy permits, not observed traffic.')),
+      list('Reachable from outside', n => n.internetIn === 'ALLOWED' || n.internetIn === 'LIMITED'),
+      namespaces.some(n => n.internetIn === 'UNKNOWN') && list('Cannot tell whether the outside reaches them', n => n.internetIn === 'UNKNOWN'),
+      list('Can reach outside', n => n.pods > 0 && n.internetOut !== 'BLOCKED'),
       list('No policy restricts anything', n => n.pods > 0 && n.ingress === 'NONE' && n.egress === 'NONE'));
   }
 
@@ -107,8 +110,8 @@ export class Panel {
         h('dt', {}, 'Ports'), h('dd', {}, workload.ports.join(', ') || 'None declared'),
         h('dt', {}, workload.kind), h('dd', {}, kindIcon(workload.kind, false), ' ',
           h('button', { type: 'button', class: 'link', onclick: () => this.handlers.open(workload.id) }, workload.name)),
-        h('dt', {}, 'From internet'), h('dd', {}, workload.internetIn ? badge(workload.internetIn) : 'Not exposed'),
-        h('dt', {}, 'To internet'), h('dd', {}, badge(workload.internetOut))),
+        h('dt', {}, 'From outside'), h('dd', {}, fromInternet(workload.internetIn)),
+        h('dt', {}, 'To outside'), h('dd', {}, badge(workload.internetOut))),
       h('section', {}, h('h3', {}, 'Policies that select it'), this.policies(workload.policies), this.create(workload.id)));
   }
 
@@ -128,34 +131,54 @@ export class Panel {
       const n = overview?.namespaces.find(x => x.name === focus.name);
       if (n) {
         extra.append(facts([
-          ['From internet', n.internetIn ? badge(n.internetIn) : 'Not exposed'],
-          ['To internet', n.pods ? badge(n.internetOut) : 'No pods'],
+          ['From outside', fromInternet(n.internetIn)],
+          ['To outside', n.pods ? badge(n.internetOut) : 'No pods'],
           ['Incoming', WALLS[n.ingress]],
           ['Outgoing', WALLS[n.egress]],
           ['Pods', String(n.pods)]
         ]));
         if (n.incomplete) extra.append(h('p', { class: 'notice' }, 'Some policies here could not be read, so results may be unknown.'));
-        if (n.internetIn) actions.push(why('internet', focus.id, 'Why from internet?'));
-        if (n.pods) actions.push(why(focus.id, 'internet', 'Why to internet?'));
+        if (n.internetIn) actions.push(why('internet', focus.id, 'Why from outside?'));
+        if (n.pods) actions.push(why(focus.id, 'internet', 'Why to outside?'));
       }
     } else if (focus.type === 'gateway') {
-      const gateway = overview?.gateways.find(g => g.id === focus.id);
-      extra.append(
-        h('section', {}, h('h3', {}, 'Host names and addresses'),
-          gateway?.hosts.length ? h('ul', { class: 'plain' }, gateway.hosts.map(x => h('li', {}, x))) : h('p', { class: 'muted' }, 'None published.')));
+      const node = overview?.gateways.find(g => g.id === focus.id);
+      if (node) {
+        const list = (title: string, items: string[]) => items.length > 0
+          && h('section', {}, h('h3', {}, title), h('ul', { class: 'plain' }, items.map(x => h('li', {}, x))));
+        extra.append(...[
+          ...tagWords(node).map(t => h('p', { class: 'notice' }, h('strong', {}, t.word.charAt(0).toUpperCase() + t.word.slice(1)),
+            `. ${TAG_HELP[t.tag]}`)),
+          list('Addresses', node.addresses),
+          list('Host names', node.hosts),
+          list(node.level === 'GATEWAY' ? 'Listeners and facts' : node.level === 'ROUTE' ? 'Paths and facts' : 'Ports and facts',
+            node.details),
+          list('Workloads reached', node.targets.map(t => nameOf(t, overview)))
+        ].filter((part): part is HTMLElement => !!part));
+        if (focus.inbound.length) actions.push(why('internet', focus.id, 'Why from outside?'));
+      }
     } else if (focus.type === 'workload') {
-      actions.push(why('internet', focus.id, 'Why from internet?'), why(focus.id, 'internet', 'Why to internet?'));
+      actions.push(why('internet', focus.id, 'Why from outside?'), why(focus.id, 'internet', 'Why to outside?'));
     } else {
-      extra.append(h('p', {}, 'Every address outside the cluster and outside the internal ranges your administrator has set. Napoli does not see firewalls between the cluster and the internet.'));
+      extra.append(h('p', {}, 'Every address outside the cluster and outside the internal ranges your administrator has set. Napoli does not see firewalls between the cluster and the outside.'));
     }
+
+    const node = focus.type === 'gateway' ? overview?.gateways.find(g => g.id === focus.id) : undefined;
+    const what = !node ? TYPE_LABEL[focus.type]
+      : `${node.level === 'SERVICE' || (node.kind === LEVEL_NAME[node.level] && !node.tier) ? node.kind
+        : `${stepName(node.level, node.tier)}, ${node.kind}`}${node.namespace ? ` in ${node.namespace}` : ''}`;
+    // The detail view lists them itself, so beside it they are not said twice.
+    const ways = preview && wayList(focus.ways, overview, id => this.handlers.open(id));
 
     this.render(
       h('div', { class: 'head' }, h('h2', {},
-        focus.type === 'workload' && kindIcon(kindOf(focus.id)), focus.type === 'namespace' && kindIcon('Namespace', false), focus.name),
-        h('p', { class: 'muted' }, TYPE_LABEL[focus.type], focus.type === 'workload' ? ` in ${focus.namespace}` : '')),
+        focus.type === 'workload' && kindIcon(kindOf(focus.id)), focus.type === 'namespace' && kindIcon('Namespace', false),
+        node?.name ?? focus.name),
+        h('p', { class: 'muted' }, what, focus.type === 'workload' ? ` in ${focus.namespace}` : '')),
       preview && this.open(focus.id),
       actions.length > 0 && h('div', { class: 'actions' }, actions),
       extra,
+      ways,
       (focus.type === 'workload' || focus.type === 'namespace') && h('section', {},
         h('h3', {}, 'Policies that select it'), this.policies(focus.policies), this.create(focus.id)));
 
@@ -181,8 +204,8 @@ export class Panel {
     target.append(
       h('dl', { class: 'facts' },
         h('dt', {}, 'Kind'), h('dd', {}, workload.kind),
-        h('dt', {}, 'From internet'), h('dd', {}, workload.internetIn ? badge(workload.internetIn) : 'Not exposed'),
-        h('dt', {}, 'To internet'), h('dd', {}, badge(workload.internetOut)),
+        h('dt', {}, 'From outside'), h('dd', {}, fromInternet(workload.internetIn)),
+        h('dt', {}, 'To outside'), h('dd', {}, badge(workload.internetOut)),
         h('dt', {}, 'Incoming'), h('dd', {}, workload.ingressRestricted ? 'Restricted by policy' : 'Not restricted'),
         h('dt', {}, 'Outgoing'), h('dd', {}, workload.egressRestricted ? 'Restricted by policy' : 'Not restricted'),
         h('dt', {}, 'Ports'), h('dd', {}, workload.ports.join(', ') || 'None declared')),

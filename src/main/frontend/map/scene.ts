@@ -11,16 +11,18 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Line2 } from 'three/examples/jsm/lines/Line2.js';
 import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { Cloud, DoorOpen, Maximize, Minus, Plus } from 'lucide';
+import { Cloud, Maximize, Minus, Plus } from 'lucide';
 import { h, icon, replace } from '../dom';
-import { iconUrl } from '../icons';
+import { iconUrl, kindIcon } from '../icons';
 import { podId, workloadOf } from '../ids';
 import { mark, STATE_LABEL } from '../states';
-import { around, describe, tagText, type Trace, waysIn } from '../trace';
-import type { Link, NamespaceDetail, Overview, State } from '../types';
+import { describe, onWays, tagText, touches, type Trace } from '../trace';
+import type { Gateway, Link, NamespaceDetail, State } from '../types';
+import { isClosed, LEVEL_ICON } from '../ways';
 import { animate, marks, reducedMotion } from './flow';
-import type { Floor, GatewayBox, RoomBox, TileBox } from './layout';
 import { faded, type Palette, palette, stateColor } from './palette';
+import { between, type Box, type Floor, type Line as PlanLine, moved, type Point, type RoomBox, type ServiceBox, type TileBox, unsure } from './plan';
+import { chipsOf, ease, TURN } from './view';
 
 export interface SceneHandlers {
   select(id: string | null): void;
@@ -33,12 +35,25 @@ export interface SceneHandlers {
 }
 
 interface Spec { owner: string; namespace: string; color: keyof Palette; x: number; y: number; z: number; w: number; h: number; d: number }
-/** A box standing for the internet or a gateway: where its middle is, and its size. */
+/** A box that is not part of a room: where its middle is, and its size. */
 export interface Slab { centre: Vector3; w: number; h: number; d: number }
-interface Label { element: HTMLElement; id: string; at: () => Vector3; priority: number; room?: RoomBox; tile?: TileBox }
+interface Label {
+  element: HTMLElement; id: string; at: () => Vector3; priority: number; room?: RoomBox; tile?: TileBox;
+  service?: ServiceBox;
+  /** The stretch of the plan its box has to itself; a longer name is cut short. */
+  width?: number;
+  /** Which of the places around its box it was last put in. */
+  place?: number;
+}
+/** Where the camera stands. */
+interface View { position: Vector3; target: Vector3; zoom: number }
 
 export const WALL = { ALL: { thick: 18, high: 64 }, SOME: { thick: 11, high: 44 }, NONE: { thick: 5, high: 14 } };
-const DOOR = 40;
+const DOOR = 24;
+/** However small its box is on the screen, this much of a name stays. */
+const NAME = 68;
+/** With no more boxes on the ways in than this, every one is named, crowded or not. */
+const FEW = 12;
 export const TILE_HIGH = 26;
 const UP = new Vector3(0, 1, 0);
 /** Between the marks on a line, and how fast they go, in units of the plan. */
@@ -46,13 +61,13 @@ const SPACING = 110;
 const SPEED = 60;
 /** No more marks than this, whatever the size of the cluster. */
 const MARKS = 2000;
-/** How far the two directions between a pair are moved apart. */
-const APART = 7;
-
-const keyOf = (link: Link) => `${link.from} ${link.to} ${link.state}`;
+/** The lines that lie on the floor. */
+const GROUND = 6;
+/** How thick the boxes of the way in are once lifted. */
+const SLAB = 20;
 
 /** A connection as it is drawn. */
-interface Path { link: Link; points: Vector3[]; color: Color; width: number; line: Line2 }
+interface Path { of: PlanLine; points: Vector3[]; color: Color; width: number; line: Line2; closed: boolean }
 const POD = 18;
 const ICON = 52;
 
@@ -87,19 +102,16 @@ export abstract class SceneView {
   protected controls!: OrbitControls;
   protected readonly renderer = new WebGLRenderer({ antialias: true, alpha: true });
   protected readonly labels = h('div', { class: 'space-labels' });
+  /** What is drawn: the plan itself, or a moment on the way to it. */
   protected floor: Floor | null = null;
-  protected overview: Overview | null = null;
+  private plan: Floor | null = null;
+  private turning = 0;
   protected colors = palette();
   protected trace: Trace | null = null;
-  /** While the picture is narrowed to the trace: what is left of it. */
-  protected left: ((id: string) => boolean) | null = null;
-  /** Where the internet and the gateways stand. */
-  protected readonly stacked = new Map<string, Slab>();
-  /** 0 keeps everything on the floor; 1 lifts the gateways and the internet to their own layers. */
-  protected lift = 0;
+  private dimming = false;
+  /** 0 keeps everything on the floor; 1 lifts the ways in and the outside to their own heights. */
+  protected lift = 1;
   protected framed = false;
-  /** Lines stay visible through walls. */
-  protected onTop = false;
 
   private readonly scene = new Scene();
   private readonly surface: HTMLElement;
@@ -109,10 +121,12 @@ export abstract class SceneView {
   /** The marks that travel along the lines. */
   private readonly marker = new InstancedMesh(new ConeGeometry(6, 15, 8), new MeshBasicMaterial(), MARKS);
   private paths: Path[] = [];
-  private hovered = new Set<string>();
+  private hovered = new Set<PlanLine>();
   private readonly cube = new BoxGeometry(1, 1, 1);
   private readonly cone = new ConeGeometry(9, 24, 10);
   private readonly sheet = new PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  /** The boxes outside the rooms: flat on the plan, and how high each is lifted. */
+  private readonly slabs = new Map<string, { box: Box; h: number; up: number }>();
 
   private selected: string | null = null;
   private found = new Set<string>();
@@ -171,14 +185,10 @@ export abstract class SceneView {
 
   // ---- what the two views do differently -----------------------------------------------
 
-  /** Says where the internet and each gateway go. */
-  protected abstract stack(floor: Floor): void;
+  /** How much higher each level of the way in stands than the one it leads to. */
+  protected abstract step(floor: Floor): number;
   /** Height of walls and blocks, as a share of full height. */
   protected abstract rise(): number;
-  /** The connections shown while nothing is traced. */
-  protected abstract baseLines(): { points: Vector3[]; link: Link; fade: number }[];
-  /** How high a traced connection arches between two points. */
-  protected abstract arch(from: Vector3, to: Vector3): number;
   /** Whether a room is seen closely enough for its pods to be worth fetching. */
   protected abstract nearEnough(room: RoomBox): boolean;
   protected abstract zoom(factor: number): void;
@@ -188,20 +198,74 @@ export abstract class SceneView {
   protected abstract key(key: string): boolean;
   protected abstract sizeCamera(width: number, height: number): void;
   protected labelsShown(): boolean { return true; }
-  protected addPlates(): void {}
 
   // ---- what the application asks --------------------------------------------------------
 
-  /** @param refit frame the picture again, when what it holds has been narrowed or widened */
-  show(floor: Floor | null, overview: Overview, refit = false): void {
-    this.floor = floor;
-    this.overview = overview;
+  /**
+   * @param refit frame the picture again
+   * @param turn let what was there travel to where it stands now
+   */
+  show(floor: Floor | null, refit = false, turn = false): void {
+    cancelAnimationFrame(this.turning);
+    const from = this.floor;
+    const changed = !floor || !this.plan || moved(this.plan, floor);
+    this.plan = floor;
     this.trace = null;
-    this.left = null;
+    this.dimming = false;
     this.readout.hidden = true;
-    this.details.clear();
+    this.hovered.clear();
+    if (changed) this.details.clear();
+    if (turn && changed && floor && from && this.framed && this.host.clientWidth && !reducedMotion()) {
+      this.travel(from, floor, refit);
+      return;
+    }
+    this.floor = floor;
     this.build();
     if (refit && this.framed) this.reset();
+  }
+
+  private travel(from: Floor, to: Floor, refit: boolean): void {
+    const here = this.view();
+    let goal: View | null = null;
+    if (refit) {
+      this.floor = to;
+      this.build();
+      this.reset();
+      goal = this.view();
+      this.look(here);
+    }
+    const start = performance.now();
+    const step = (now: number) => {
+      const t = ease(Math.min(1, (now - start) / TURN));
+      this.floor = t < 1 ? between(from, to, t) : to;
+      if (goal) {
+        this.look({
+          position: here.position.clone().lerp(goal.position, t), target: here.target.clone().lerp(goal.target, t),
+          zoom: here.zoom + (goal.zoom - here.zoom) * t
+        });
+      }
+      this.build();
+      // Drawn now: a drawing asked for later would be withdrawn by the next step before it happened.
+      cancelAnimationFrame(this.frame);
+      this.render();
+      if (t < 1) this.turning = requestAnimationFrame(step);
+    };
+    // What is drawn and what it was built from stay the same thing until the first step.
+    this.floor = from;
+    this.build();
+    this.turning = requestAnimationFrame(step);
+  }
+
+  private view(): View {
+    return { position: this.camera.position.clone(), target: this.controls.target.clone(), zoom: this.camera.zoom };
+  }
+
+  private look(view: View): void {
+    this.camera.position.copy(view.position);
+    this.controls.target.copy(view.target);
+    this.camera.zoom = view.zoom;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
   }
 
   enter(): void {
@@ -231,10 +295,13 @@ export abstract class SceneView {
   select(id: string | null, reveal = false): void {
     this.selected = id;
     this.paintPods();
+    this.paintSolids();
     this.markLabels();
     if (id && reveal) {
       const at = this.anchor(workloadOf(id));
-      if (at) {
+      // What is already in the picture stays where it is.
+      const seen = at?.clone().project(this.camera);
+      if (at && (Math.abs(seen!.x) > 0.85 || Math.abs(seen!.y) > 0.85)) {
         const move = at.clone().sub(this.controls.target).setY(0);
         this.camera.position.add(move);
         this.controls.target.add(move);
@@ -244,21 +311,13 @@ export abstract class SceneView {
     this.draw();
   }
 
-  protected there(id: string): boolean {
-    return !this.left || this.left(id);
-  }
-
-  /** As on the map: the rest is quietened, or with `only`, not drawn at all. */
-  showTrace(trace: Trace | null, only = false): void {
-    this.trace = trace && this.anchor(trace.id) ? trace : null;
-    this.left = only && this.trace ? around(this.trace) : null;
-    this.readout.hidden = !this.trace;
-    if (this.trace) {
-      const hidden = [...this.trace.peers.keys()].filter(id => !this.anchor(id)).length;
-      this.readout.textContent = describe(this.trace, hidden);
-    }
+  /** As on the map. */
+  showTrace(trace: Trace | null, dim = true): void {
+    this.trace = trace;
+    this.dimming = dim && !!trace && !!this.anchor(trace.id);
+    this.readout.hidden = !trace || !dim;
+    if (trace) this.readout.textContent = describe(trace, 0);
     this.repaint();
-    this.placeBlocks();
     this.connect();
   }
 
@@ -275,8 +334,7 @@ export abstract class SceneView {
     this.disposeGroup(this.building);
     this.blocks.clear();
     this.pods.clear();
-    this.stacked.clear();
-    this.details.clear();
+    this.slabs.clear();
     this.icons = [];
     this.solids = null;
     this.specs = [];
@@ -290,21 +348,34 @@ export abstract class SceneView {
       this.draw();
       return;
     }
-    this.stack(floor);
+    const step = this.step(floor);
+    this.slabs.set('internet', { box: floor.outside, h: SLAB, up: step * (floor.depth + 1) });
+    for (const node of floor.nodes) this.slabs.set(node.id, { box: node, h: SLAB, up: step * (floor.depth - node.level) });
+    for (const peer of floor.peers) this.slabs.set(peer.id, { box: peer, h: 14, up: 7 });
+    for (const group of floor.groups) this.slabs.set(`group:${group.side}`, { box: group, h: 3, up: -1.5 });
+    for (const room of floor.rooms) {
+      for (const service of room.services) this.slabs.set(service.id, { box: service, h: 18, up: 9 });
+    }
     this.furnish(floor);
     this.solids = new InstancedMesh(this.cube, new MeshLambertMaterial(), this.specs.length);
     this.solids.frustumCulled = false;
     this.building.add(this.solids);
 
-    for (const [id, slab] of this.stacked) {
-      const mesh = new Mesh(this.cube, new MeshLambertMaterial({ color: id === 'internet' ? this.colors.outside : this.colors.gate }));
-      mesh.userData.id = id;
-      mesh.scale.set(slab.w, slab.h, slab.d);
+    const nodes = new Map<string, Gateway | null>([...floor.nodes.map(n => [n.id, n.node] as const),
+      ...floor.rooms.flatMap(r => r.services.map(s => [s.id, s.node] as const))]);
+    for (const id of this.slabs.keys()) {
+      const node = nodes.get(id) ?? undefined;
+      const color = new Color(id === 'internet' ? this.colors.outside : id.startsWith('group:') ? this.colors.room : this.colors.gate);
+      if (node && node.level !== 'SERVICE') color.lerp(new Color(this.colors.wallSoft), unsure(node) ? 0.2 : 0.75);
+      if (isClosed(node)) color.lerp(new Color(this.colors.bg), 0.45);
+      const mesh = new Mesh(this.cube, new MeshLambertMaterial({ color }));
+      mesh.userData.id = id.startsWith('group:') || (floor.nodes.some(n => n.id === id && !n.node)) ? undefined : id;
       this.blocks.set(id, mesh);
       this.building.add(mesh);
     }
     for (const room of floor.rooms) {
       for (const tile of room.tiles) {
+        if (tile.h < 80) continue;
         const mesh = new Mesh(this.sheet, new MeshBasicMaterial({ map: texture(tile.workload.kind, () => this.draw()), transparent: true }));
         mesh.scale.set(ICON, 1, ICON);
         mesh.userData.id = tile.workload.id;
@@ -314,7 +385,6 @@ export abstract class SceneView {
         this.building.add(mesh);
       }
     }
-    this.addPlates();
     this.paintSolids();
     this.placeBlocks();
     this.label(floor);
@@ -323,8 +393,8 @@ export abstract class SceneView {
   }
 
   private furnish(floor: Floor): void {
-    const incoming = new Set(this.overview!.links.map(l => l.to));
-    const outgoing = new Set(this.overview!.links.map(l => l.from));
+    // Where a line starts or ends on a wall there is a door in it.
+    const ends = floor.lines.filter(l => !l.closed).flatMap(l => [l.points[0]!, l.points[l.points.length - 1]!]);
     for (const room of floor.rooms) {
       const name = room.namespace.name;
       const id = `ns:${name}`;
@@ -336,20 +406,29 @@ export abstract class SceneView {
         this.specs.push({ owner, namespace: name, color: tone, x: x + w / 2, y: y + height / 2, z: z + d / 2, w, h: height, d });
 
       add(room.x, room.y, room.w, room.h, 3, 'room', -3);
-      // A wall along x, broken by a door or, for an unprotected room, into dashes.
-      const along = (z: number, door: number | null) => {
+      /** One wall, along x when flat, broken by doors or, for an unprotected room, into dashes. */
+      const wall = (flat: boolean, fixed: number, start: number, end: number) => {
+        const gaps = ends.filter(p => Math.abs(p[flat ? 1 : 0] - fixed) < 1 && p[flat ? 0 : 1] > start && p[flat ? 0 : 1] < end)
+          .map(p => p[flat ? 0 : 1]).sort((a, b) => a - b);
         const spans: [number, number][] = [];
-        if (door !== null && !open) spans.push([room.x, door - DOOR / 2], [door + DOOR / 2, room.x + room.w]);
-        else if (open) for (let x = room.x; x < room.x + room.w; x += 56) spans.push([x, Math.min(x + 34, room.x + room.w)]);
-        else spans.push([room.x, room.x + room.w]);
-        for (const [from, to] of spans) add(from, z - thick / 2, to - from, thick, high, color);
+        if (open) for (let v = start; v < end; v += 46) spans.push([v, Math.min(v + 28, end)]);
+        else {
+          let from = start;
+          for (const gap of gaps) {
+            if (gap - DOOR / 2 > from) spans.push([from, gap - DOOR / 2]);
+            from = Math.max(from, gap + DOOR / 2);
+          }
+          if (end > from) spans.push([from, end]);
+        }
+        for (const [a, b] of spans) {
+          if (flat) add(a, fixed - thick / 2, b - a, thick, high, color);
+          else add(fixed - thick / 2, a, thick, b - a, high, color);
+        }
       };
-      along(room.y, incoming.has(id) ? room.x + room.w - 58 : null);
-      along(room.y + room.h, outgoing.has(id) ? room.x + 58 : null);
-      for (const x of [room.x, room.x + room.w]) {
-        if (open) for (let z = room.y; z < room.y + room.h; z += 56) add(x - thick / 2, z, thick, Math.min(34, room.y + room.h - z), high, color);
-        else add(x - thick / 2, room.y, thick, room.h, high, color);
-      }
+      wall(true, room.y, room.x, room.x + room.w);
+      wall(true, room.y + room.h, room.x, room.x + room.w);
+      wall(false, room.x, room.y, room.y + room.h);
+      wall(false, room.x + room.w, room.y, room.y + room.h);
       for (const tile of room.tiles) add(tile.x, tile.y, tile.w, tile.h, TILE_HIGH, 'tile', 0, tile.workload.id);
     }
   }
@@ -378,16 +457,16 @@ export abstract class SceneView {
     this.specs.forEach((spec, i) => {
       const flat = spec.color === 'room';
       dummy.position.set(spec.x, flat ? spec.y : spec.y * rise, spec.z);
-      // Of no size, it is neither seen nor pointed at.
-      if (this.there(spec.owner)) dummy.scale.set(spec.w, flat ? spec.h : spec.h * rise, spec.d);
-      else dummy.scale.setScalar(0);
+      dummy.scale.set(spec.w, flat ? spec.h : spec.h * rise, spec.d);
       dummy.updateMatrix();
       solids.setMatrixAt(i, dummy.matrix);
       color.set(this.colors[spec.color]);
       // Extruded walls carry far more colour than lines on the plan, so they are toned down.
       if (spec.color === 'wall') color.lerp(background, 0.25);
       if (this.quiet(spec.namespace, involved)) color.lerp(background, 0.7);
-      if (this.trace?.id === spec.owner) color.lerp(new Color(this.colors.wall), flat ? 0.05 : 0.6);
+      if (this.selected === spec.owner || (this.dimming && this.trace?.id === spec.owner)) {
+        color.lerp(new Color(this.colors.wall), flat ? 0.08 : 0.6);
+      }
       solids.setColorAt(i, color);
     });
     solids.instanceMatrix.needsUpdate = true;
@@ -395,7 +474,6 @@ export abstract class SceneView {
     solids.computeBoundingSphere();
 
     for (const { mesh, namespace } of this.icons) {
-      mesh.visible = this.there(mesh.userData.id as string);
       mesh.position.y = TILE_HIGH * rise + 1;
       (mesh.material as MeshBasicMaterial).opacity = this.quiet(namespace, involved) ? 0.25 : 1;
     }
@@ -404,38 +482,26 @@ export abstract class SceneView {
 
   /** The namespaces the traced connections touch, or null when nothing is traced. */
   private involved(): Set<string> | null {
-    if (!this.trace) return null;
+    if (!this.trace || !this.dimming) return null;
     const names = new Set<string>();
-    for (const id of [this.trace.id, ...this.trace.peers.keys()]) {
+    for (const id of [this.trace.id, ...this.trace.peers.keys(), ...onWays(this.trace)]) {
       if (id.startsWith('ns:')) names.add(id.slice(3));
       else if (id.startsWith('w:')) names.add(id.slice(2).split('/')[0]!);
     }
     return names;
   }
 
-  /** The internet column and gateway boxes of the flat plan, moved towards their layers by the lift. */
-  protected slabAt(id: string): Slab {
-    const floor = this.floor!;
-    const up = this.stacked.get(id)!;
-    const flatBox = id === 'internet' ? floor.internet : floor.gateways.find(g => g.gateway.id === id) as GatewayBox;
-    const t = this.lift;
-    return {
-      centre: new Vector3(mix(flatBox.x + flatBox.w / 2, up.centre.x, t), mix(up.h / 2, up.centre.y, t),
-        mix(flatBox.y + flatBox.h / 2, up.centre.z, t)),
-      w: mix(flatBox.w, up.w, t), h: up.h, d: mix(flatBox.h, up.d, t)
-    };
+  /** A box of the flat plan, moved towards its height by the lift. */
+  private slabAt(id: string): Slab {
+    const { box, h, up } = this.slabs.get(id)!;
+    return { centre: new Vector3(box.x + box.w / 2, mix(h / 2, up, this.lift), box.y + box.h / 2), w: box.w, h, d: box.h };
   }
 
   private placeBlocks(): void {
     for (const [id, mesh] of this.blocks) {
-      mesh.visible = this.there(id);
       const slab = this.slabAt(id);
       mesh.position.copy(slab.centre);
       mesh.scale.set(slab.w, slab.h, slab.d);
-    }
-    for (const child of this.building.children) {
-      const carries = child.userData.plate as string[] | undefined;
-      if (carries) child.visible = this.lift > 0.95 && carries.some(id => this.there(id));
     }
   }
 
@@ -445,11 +511,11 @@ export abstract class SceneView {
     return this.floor?.rooms.find(r => `ns:${r.namespace.name}` === id);
   }
 
-  /** The point a traced connection starts or ends at. */
+  /** The point something is found at. */
   protected anchor(id: string): Vector3 | null {
     const floor = this.floor;
     if (!floor) return null;
-    if (this.stacked.has(id)) {
+    if (this.slabs.has(id)) {
       const slab = this.slabAt(id);
       return slab.centre.clone().setY(slab.centre.y + slab.h / 2);
     }
@@ -465,65 +531,42 @@ export abstract class SceneView {
       : this.anchor(`ns:${room.namespace.name}`);
   }
 
-  protected bezier(a: Vector3, b: Vector3, c: Vector3, d: Vector3): Vector3[] {
-    return Array.from({ length: 33 }, (_, i) => {
-      const t = i / 32;
-      const u = 1 - t;
-      return new Vector3()
-        .addScaledVector(a, u * u * u).addScaledVector(b, 3 * u * u * t)
-        .addScaledVector(c, 3 * u * t * t).addScaledVector(d, t * t * t);
-    });
-  }
-
-  /** An arc between items on one layer, an S-curve between layers. */
-  protected arc(from: Vector3, to: Vector3): Vector3[] {
-    if (this.lift > 0 && Math.abs(from.y - to.y) > this.floorGap() * 0.4) {
-      const middle = (from.y + to.y) / 2;
-      return this.bezier(from, from.clone().setY(middle), to.clone().setY(middle), to);
+  /** The height of a line where it ends: that of the lifted box whose edge it ends on. */
+  private heightAt([x, z]: Point): number {
+    const floor = this.floor!;
+    for (const [id, box] of [['internet', floor.outside] as const, ...floor.nodes.map(n => [n.id, n] as const)]) {
+      if (x >= box.x - 1 && x <= box.x + box.w + 1 && z >= box.y - 1 && z <= box.y + box.h + 1) {
+        return Math.max(GROUND, this.slabAt(id).centre.y);
+      }
     }
-    const height = this.arch(from, to);
-    return this.bezier(from, from.clone().setY(from.y + height), to.clone().setY(to.y + height), to);
+    return GROUND;
   }
 
-  /** Height between two layers. */
-  protected floorGap(): number { return 0; }
+  /** A line of the plan carried from height to height: it travels along the floor and climbs at its ends. */
+  private raise(points: Point[]): Vector3[] {
+    const first = points[0]!;
+    const last = points[points.length - 1]!;
+    const from = this.heightAt(first);
+    const to = this.heightAt(last);
+    const at = ([x, z]: Point, y: number) => new Vector3(x, y, z);
+    // Between two lifted things it stays up and comes down where it arrives.
+    const run = from > GROUND && to > GROUND ? from : GROUND;
+    const raised = points.map(p => at(p, run));
+    if (from !== run) raised.unshift(at(first, from));
+    if (to !== run) raised.push(at(last, to));
+    return raised;
+  }
 
-  /** Draws the plan's connections, or the traced item's while something is traced. */
+  /** Draws the plan's connections. */
   protected connect(): void {
     this.disposeGroup(this.links);
     this.paths = [];
     this.marker.count = 0;
-    if (!this.floor || !this.overview) return;
-    if (this.trace) {
-      const own = this.anchor(this.trace.id)!;
-      // As on the map: the way in from outside, when the rest of the picture is gone.
-      for (const gateway of this.left ? waysIn(this.trace) : []) {
-        const to = this.anchor(gateway);
-        if (!to) continue;
-        const sky = this.slabAt('internet');
-        const from = sky.centre.clone().setY(sky.centre.y - sky.h / 2);
-        this.line(this.arc(from, to), { from: 'internet', to: gateway, state: 'ALLOWED', ports: '' }, 3.5, 0);
-      }
-      for (const [id, peer] of this.trace.peers) {
-        const other = this.anchor(id);
-        if (!other || other.distanceTo(own) < 1) continue;
-        // Seen along the line, each direction keeps to its own side of it.
-        const both = !!peer.in && !!peer.out;
-        const draw = (from: Vector3, to: Vector3, link: Link) => {
-          const points = this.arc(from, to);
-          if (both) {
-            const aside = new Vector3().crossVectors(UP, to.clone().sub(from));
-            if (aside.lengthSq() < 1) aside.set(1, 0, 0);
-            aside.setLength(APART);
-            points.forEach(p => p.add(aside));
-          }
-          this.line(points, link, 3.5, 0);
-        };
-        if (peer.in) draw(other, own, { from: id, to: this.trace.id, state: peer.in, ports: '' });
-        if (peer.out) draw(own, other, { from: this.trace.id, to: id, state: peer.out, ports: '' });
-      }
-    } else {
-      for (const { points, link, fade } of this.baseLines()) this.line(points, link, 2, fade);
+    if (!this.floor) return;
+    const onWay = this.dimming && this.trace ? onWays(this.trace) : null;
+    for (const line of this.floor.lines) {
+      const away = !!onWay && !touches(line.links, this.trace!, onWay);
+      this.line(line, this.raise(line.points), line.closed ? 1.2 : onWay && !away ? 3.5 : 2.2, away ? 0.75 : 0);
     }
     this.widen();
     this.paintMarks(performance.now() / 1000);
@@ -539,7 +582,8 @@ export abstract class SceneView {
     const direction = new Vector3();
     let count = 0;
     for (const path of this.paths) {
-      if (this.hovered.size && !this.hovered.has(keyOf(path.link))) continue;
+      // Nothing moves where nothing gets in.
+      if (path.closed || (this.hovered.size && !this.hovered.has(path.of))) continue;
       marks(path.points.map(p => [p.x, p.y, p.z]), SPACING * size, travelled * size, 34, (at, to) => {
         if (count >= MARKS) return;
         dummy.position.set(...at);
@@ -555,34 +599,35 @@ export abstract class SceneView {
     this.marker.instanceMatrix.needsUpdate = true;
     if (this.marker.instanceColor) this.marker.instanceColor.needsUpdate = true;
     const material = this.marker.material as MeshBasicMaterial;
-    material.depthTest = !this.onTop;
-    material.transparent = this.onTop;
+    material.depthTest = false;
+    material.transparent = true;
   }
 
   /** Lines under the pointer are drawn heavier. */
   private widen(): void {
     for (const path of this.paths) {
-      path.line.material.linewidth = this.hovered.has(keyOf(path.link)) ? path.width * 2 : path.width;
+      path.line.material.linewidth = this.hovered.has(path.of) ? path.width * 2 : path.width;
     }
   }
 
-  private emphasise(keys: string[]): void {
-    if (keys.length === this.hovered.size && keys.every(k => this.hovered.has(k))) return;
-    this.hovered = new Set(keys);
+  private emphasise(lines: PlanLine[]): void {
+    if (lines.length === this.hovered.size && lines.every(l => this.hovered.has(l))) return;
+    this.hovered = new Set(lines);
     this.widen();
     this.paintMarks(performance.now() / 1000);
     this.draw();
   }
 
-  private line(points: Vector3[], link: Link, width: number, fade: number): void {
-    const state = link.state;
-    const full = stateColor(this.colors, state);
+  private line(of: PlanLine, points: Vector3[], width: number, fade: number): void {
+    if (points.length < 2) return;
+    const state: State = of.links[0]?.state ?? 'ALLOWED';
+    const full = of.closed ? this.colors.wallSoft : stateColor(this.colors, state);
     const color = new Color(fade ? faded(this.colors, full, fade) : full);
     const geometry = new LineGeometry();
     geometry.setPositions(points.flatMap(p => [p.x, p.y, p.z]));
     const material = new LineMaterial({
-      color: color.getHex(), linewidth: width, depthTest: !this.onTop, transparent: this.onTop,
-      dashed: state === 'LIMITED' || state === 'UNKNOWN',
+      color: color.getHex(), linewidth: width, depthTest: false, transparent: true,
+      dashed: !of.closed && (state === 'LIMITED' || state === 'UNKNOWN'),
       dashSize: state === 'LIMITED' ? 24 : 6, gapSize: state === 'LIMITED' ? 14 : 12
     });
     material.resolution.set(this.host.clientWidth || 1, this.host.clientHeight || 1);
@@ -590,25 +635,26 @@ export abstract class SceneView {
     line.computeLineDistances();
     line.frustumCulled = false;
     line.renderOrder = 2;
+    this.links.add(line);
 
-    const tip = points[points.length - 1]!;
-    const direction = tip.clone().sub(points[Math.max(0, points.length - 3)]!).normalize();
-    const head = new Mesh(this.cone, new MeshBasicMaterial({ color, depthTest: !this.onTop, transparent: this.onTop }));
-    head.position.copy(tip).addScaledVector(direction, -12);
-    head.quaternion.setFromUnitVectors(UP, direction);
-    head.renderOrder = 2;
-    this.links.add(line, head);
-    this.paths.push({ link, points, color, width, line });
+    if (of.arrow) {
+      const tip = points[points.length - 1]!;
+      const direction = tip.clone().sub(points[points.length - 2]!).normalize();
+      const head = new Mesh(this.cone, new MeshBasicMaterial({ color, depthTest: false, transparent: true }));
+      head.position.copy(tip).addScaledVector(direction, -10);
+      head.quaternion.setFromUnitVectors(UP, direction);
+      head.renderOrder = 2;
+      this.links.add(head);
+    }
+    this.paths.push({ of, points, color, width, line, closed: of.closed });
   }
 
-  /** The connections whose line passes under the pointer. */
-  private linesAt(clientX: number, clientY: number): Link[] {
-    // A hovered item's lines vanish as the pointer leaves it, so only a selection's can be pointed at.
-    if (this.trace && !(this.selected && this.trace.id === workloadOf(this.selected))) return [];
+  /** The lines that pass under the pointer. */
+  private linesAt(clientX: number, clientY: number): PlanLine[] {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
-    const near: { link: Link; distance: number }[] = [];
+    const near: { line: PlanLine; distance: number }[] = [];
     for (const path of this.paths) {
       const flat = path.points.map(p => {
         const v = p.clone().project(this.camera);
@@ -622,10 +668,10 @@ export abstract class SceneView {
         const t = length === 0 ? 0 : Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / length));
         distance = Math.min(distance, Math.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay)));
       }
-      if (distance < 7) near.push({ link: path.link, distance });
+      if (distance < 7) near.push({ line: path.of, distance });
     }
     const closest = Math.min(...near.map(n => n.distance));
-    return near.filter(n => n.distance <= closest + 1.5).map(n => n.link);
+    return near.filter(n => n.distance <= closest + 1.5).map(n => n.line);
   }
 
   private disposeGroup(group: Group): void {
@@ -641,10 +687,10 @@ export abstract class SceneView {
 
   /** Seen closely enough, each workload shows its pods as small blocks. */
   protected loadPods(): void {
-    if (!this.floor || !this.framed) return;
+    if (!this.floor || this.floor !== this.plan || !this.framed) return;
     for (const room of this.floor.rooms) {
       const name = room.namespace.name;
-      if (this.details.has(name) || !room.tiles.length || !this.nearEnough(room)) continue;
+      if (this.details.has(name) || !room.tiles.some(t => t.h >= 80) || !this.nearEnough(room)) continue;
       this.details.add(name);
       const floor = this.floor;
       this.handlers.detail(name).then(detail => {
@@ -671,7 +717,6 @@ export abstract class SceneView {
     for (const [id, cube] of this.pods) {
       const chosen = id === this.selected;
       const material = cube.material as MeshLambertMaterial;
-      cube.visible = this.there(id);
       material.color.set(chosen ? this.colors.wall : cube.userData.ready ? this.colors.ok : this.colors.limited);
       cube.scale.setScalar(chosen ? POD * 1.45 : POD);
     }
@@ -680,6 +725,10 @@ export abstract class SceneView {
   // ---- labels ---------------------------------------------------------------------------
 
   private label(floor: Floor): void {
+    // A name may be as wide as the way to the next box beside it, and twice its own box where none is near.
+    const free = (box: Box, others: Box[]) => Math.min(box.w * 2, ...others
+      .filter(o => o !== box && Math.abs(o.y - box.y) < 1).map(o => Math.abs(o.x + o.w / 2 - box.x - box.w / 2)));
+    const text = (value: string) => h('span', { class: 'text' }, value);
     const button = (id: string, cls: string, ...content: (Node | string)[]) => {
       const element = h('button', { type: 'button', class: `label3 ${cls}`, 'data-id': id, onclick: () => this.handlers.select(id) }, content);
       element.addEventListener('pointerenter', () => this.handlers.hover(id));
@@ -691,24 +740,50 @@ export abstract class SceneView {
       return element;
     };
     const top = (id: string) => () => this.anchor(id)!;
-    this.items.push({ element: button('internet', 'sky', icon(Cloud), h('span', {}, 'Internet')), id: 'internet', at: top('internet'), priority: 0 });
-    for (const g of floor.gateways) {
-      const name = g.gateway.id.startsWith('gw:svc:') ? g.gateway.name.split('/')[1]! : g.gateway.name;
-      this.items.push({ element: button(g.gateway.id, 'gate', icon(DoorOpen), h('span', {}, name)), id: g.gateway.id, at: top(g.gateway.id), priority: 1 });
+    const sky = button('internet', 'sky', icon(Cloud), h('span', {}, 'Outside'));
+    this.items.push({ element: sky, id: 'internet', at: top('internet'), priority: 0 });
+    for (const group of floor.groups) {
+      this.items.push({
+        element: h('div', { class: 'label3 level' }, group.word), id: 'level:' + group.word, priority: 1.2,
+        at: () => new Vector3(group.x + group.w / 2, 4, group.y - 22)
+      });
+    }
+    const chips = (node: Parameters<typeof chipsOf>[0]) => chipsOf(node).map(t => h('span', { class: `chip chip-${t.tag}` }, t.word));
+    for (const node of floor.nodes) {
+      const content = [h('span', { class: 'row' }, node.node ? icon(LEVEL_ICON[node.node.level]) : null, text(node.title)),
+        h('span', { class: 'sub' }, node.sub), ...chips(node.node)];
+      const element = node.node ? button(node.id, isClosed(node.node) ? 'gate closed' : 'gate', ...content)
+        : h('div', { class: 'label3 gate closed plain', 'data-id': node.id }, content);
+      element.title = node.node ? `${node.node.kind} ${node.title}` : node.title;
+      this.items.push({ element, id: node.id, at: top(node.id), priority: 1.5, width: free(node, floor.nodes) });
+    }
+    for (const peer of floor.peers) {
+      const element = button(peer.id, 'peer3', h('span', { class: 'row' }, text(peer.name), mark(peer.state, STATE_LABEL[peer.state])));
+      element.title = peer.name;
+      this.items.push({ element, id: peer.id, at: top(peer.id), priority: 2.5, width: free(peer, floor.peers) });
     }
     for (const room of floor.rooms) {
+      for (const service of room.services) {
+        const content = [h('span', { class: 'row' }, kindIcon('Service', false), text(service.name)), ...chips(service.node)];
+        const element = button(service.id, service.node && !isClosed(service.node) ? 'service' : 'service closed', ...content);
+        element.title = service.name;
+        this.items.push({ element, id: service.id, at: top(service.id), priority: 2.5, service, width: service.w });
+      }
       const n = room.namespace;
       const id = `ns:${n.name}`;
-      const way = (word: string, state: State | null) => state && h('span', { class: 'way' }, word, mark(state, `${word} internet: ${STATE_LABEL[state]}`));
+      const way = (word: string, state: State | null) => state && h('span', { class: 'way' }, word, mark(state, `${word} outside: ${STATE_LABEL[state]}`));
       const element = button(id, 'room3', h('span', { class: 'name' }, n.name),
         h('span', { class: 'ways' }, way('from', n.internetIn) || '', way('to', n.workloads.length ? n.internetOut : null) || ''));
+      element.title = room.note;
       this.items.push({
-        element, id, room, priority: 2,
-        at: () => new Vector3(room.x + room.w / 2, WALL[n.ingress].high * this.rise(), room.y + 20)
+        element, id, room, priority: 2, width: room.w + 24,
+        at: () => new Vector3(room.x + room.w / 2, WALL[n.ingress].high * this.rise(), room.y + Math.min(room.h - 6, 46))
       });
       for (const tile of room.tiles) {
+        const name = button(tile.workload.id, 'tile3', h('span', { class: 'name' }, tile.workload.name));
+        name.title = tile.workload.name;
         this.items.push({
-          element: button(tile.workload.id, 'tile3', h('span', { class: 'name' }, tile.workload.name)), id: tile.workload.id, tile, priority: 3,
+          element: name, id: tile.workload.id, tile, priority: 3, width: tile.w + 16,
           at: () => new Vector3(tile.x + tile.w / 2, TILE_HIGH * this.rise() + 4, tile.y + tile.h / 2)
         });
       }
@@ -719,20 +794,24 @@ export abstract class SceneView {
 
   private markLabels(): void {
     const involved = this.involved();
+    const onWay = this.trace ? onWays(this.trace) : new Set<string>();
     for (const item of this.items) {
-      const namespace = item.room?.namespace.name ?? (item.id.startsWith('w:') ? item.id.slice(2).split('/')[0] : undefined);
-      const peer = this.trace?.peers.get(item.id);
-      const traced = item.id === this.trace?.id;
-      const quiet = this.trace
-        ? !traced && !peer && !(namespace && involved!.has(namespace))
+      const id = item.id;
+      if (id.startsWith('level:')) continue;
+      const namespace = item.room?.namespace.name ?? item.service?.namespace
+        ?? (id.startsWith('w:') ? id.slice(2).split('/')[0] : undefined);
+      const peer = this.trace?.peers.get(id);
+      const traced = id === this.trace?.id;
+      const quiet = this.dimming
+        ? !traced && !peer && !onWay.has(id) && !(!item.service && namespace && involved!.has(namespace))
         : !!namespace && !!this.matches && !this.matches.has(namespace);
-      // Narrowed, whatever is still drawn belongs to the selection.
-      item.element.classList.toggle('dim', quiet && !this.left);
-      item.element.classList.toggle('traced', traced);
-      item.element.classList.toggle('selected', item.id === this.selected);
-      item.element.classList.toggle('found', this.found.has(item.id));
+      item.element.classList.toggle('dim', quiet);
+      item.element.classList.toggle('traced', traced && this.dimming);
+      item.element.classList.toggle('selected', id === this.selected);
+      item.element.classList.toggle('found', this.found.has(id));
       item.element.querySelector(':scope > .tag')?.remove();
-      if (peer) item.element.append(h('span', { class: 'tag' }, tagText(peer)));
+      // Only while pointing at something: a selection's picture says it by where things stand.
+      if (this.dimming && peer && !onWay.has(id) && id !== 'internet') item.element.append(h('span', { class: 'tag' }, tagText(peer)));
     }
   }
 
@@ -750,23 +829,46 @@ export abstract class SceneView {
       return Math.hypot(b.x - a.x, b.y - a.y);
     };
     const taken: { x: number; y: number; w: number; h: number }[] = [];
-    const forced = (item: Label) => item.id === this.trace?.id || item.id === this.selected || !!this.trace?.peers.has(item.id);
-    const order = [...this.items].sort((a, b) => Number(forced(b)) - Number(forced(a)) || a.priority - b.priority);
+    const forced = (item: Label) => item.id === this.selected
+      || (this.dimming && (item.id === this.trace?.id || !!this.trace?.peers.has(item.id)));
+    // What is pointed at is placed first, so that it does not move away from under the pointer.
+    const rank = (item: Label) => (item.id === this.trace?.id || item.id === this.selected ? 2 : Number(forced(item)));
+    const order = [...this.items].sort((a, b) => rank(b) - rank(a) || a.priority - b.priority);
     for (const item of order) {
       const at = project(item.at());
-      let show = this.there(item.id) && at.visible && this.labelsShown() && at.x > 0 && at.x < width && at.y > 0 && at.y < height + 20;
-      if (show && item.tile && !forced(item)) show = span(item.tile.x, item.tile.w, item.tile.y) > 80;
-      if (show && item.room && !forced(item)) show = span(item.room.x, item.room.w, item.room.y) > 52;
+      let show = at.visible && this.labelsShown() && at.x > 0 && at.x < width && at.y > 0 && at.y < height + 20;
+      if (show && item.service && !forced(item)) show = span(item.service.x, item.service.w, item.service.y) > 70;
+      if (show && item.tile && !forced(item)) show = span(item.tile.x, item.tile.w, item.tile.y) > 62;
+      // A small screen draws everything smaller, so its rooms are named sooner.
+      if (show && item.room && !forced(item)) show = span(item.room.x, item.room.w, item.room.y) > Math.min(52, width / 11);
       item.element.hidden = !show;
       if (!show) continue;
+      if (item.width) {
+        const half = new Vector3(item.width / 2, 0, 0);
+        const centre = item.at();
+        const [a, b] = [project(centre.clone().sub(half)), project(centre.clone().add(half))];
+        item.element.style.maxWidth = `${Math.max(NAME, Math.floor(Math.hypot(b.x - a.x, b.y - a.y)) - 4)}px`;
+      }
       const w = item.element.offsetWidth;
       const h2 = item.element.offsetHeight;
-      const box = { x: at.x - w / 2, y: at.y - h2, w, h: h2 };
-      const collides = taken.some(o => box.x < o.x + o.w && box.x + box.w > o.x && box.y < o.y + o.h && box.y + box.h > o.y);
-      if (collides && !forced(item)) {
+      const hits = (box: { x: number; y: number; w: number; h: number }) =>
+        taken.some(o => box.x < o.x + o.w && box.x + box.w > o.x && box.y < o.y + o.h && box.y + box.h > o.y);
+      // The names on a way in are few and matter, so under and beside the box are tried as well. Any
+      // further off and a name would seem to belong to another floor.
+      const gate = item.element.classList.contains('gate');
+      const places: [number, number][] = [[at.x - w / 2, at.y - h2]];
+      if (gate) places.push([at.x - w / 2, at.y + 10], [at.x - w - 8, at.y - h2 / 2], [at.x + 8, at.y - h2 / 2]);
+      else if (item.service) places.push([at.x - w / 2, at.y + 2], [at.x - w - 8, at.y - h2 / 2], [at.x + 8, at.y - h2 / 2]);
+      const boxes = places.map(([x, y]) => ({ x, y, w, h: h2 }));
+      // What is pointed at stays where it was, if it still can.
+      const before = rank(item) === 2 ? boxes[item.place ?? 0] : undefined;
+      const box = (before && !hits(before) ? before : boxes.find(candidate => !hits(candidate))) ?? before ?? boxes[0]!;
+      // Lines run into these boxes, and an unnamed one looks like a line to nothing.
+      if (hits(box) && !forced(item) && !(gate && this.floor!.nodes.length <= FEW)) {
         item.element.hidden = true;
         continue;
       }
+      item.place = boxes.indexOf(box);
       taken.push(box);
       item.element.style.transform = `translate(${Math.round(box.x)}px, ${Math.round(box.y)}px)`;
     }
@@ -779,10 +881,10 @@ export abstract class SceneView {
     const corners: Vector3[] = this.floor!.rooms.flatMap(r => [
       new Vector3(r.x, 0, r.y), new Vector3(r.x + r.w, 0, r.y),
       new Vector3(r.x, 0, r.y + r.h), new Vector3(r.x + r.w, 0, r.y + r.h)]);
-    for (const id of this.stacked.keys()) {
+    for (const id of this.slabs.keys()) {
       const slab = this.slabAt(id);
-      corners.push(new Vector3(slab.centre.x - slab.w / 2, slab.centre.y + 60, slab.centre.z - slab.d / 2),
-        new Vector3(slab.centre.x + slab.w / 2, slab.centre.y + 60, slab.centre.z + slab.d / 2));
+      corners.push(new Vector3(slab.centre.x - slab.w / 2, slab.centre.y + 30, slab.centre.z - slab.d / 2),
+        new Vector3(slab.centre.x + slab.w / 2, slab.centre.y + 30, slab.centre.z + slab.d / 2));
     }
     return corners;
   }
@@ -818,7 +920,7 @@ export abstract class SceneView {
     for (const hit of ray.intersectObjects(this.building.children, false)) {
       const id = hit.object === this.solids && hit.instanceId !== undefined
         ? this.specs[hit.instanceId]!.owner : hit.object.userData.id as string | undefined;
-      if (id && this.there(id)) return id;
+      if (id) return id;
     }
     return null;
   }
@@ -838,8 +940,8 @@ export abstract class SceneView {
       const lines = !id || id.startsWith('ns:') ? this.linesAt(event.clientX, event.clientY) : [];
       canvas.style.cursor = id || lines.length ? 'pointer' : 'grab';
       this.handlers.hover(lines.length ? null : id);
-      this.handlers.lineHover(lines.length ? lines : null, event.clientX, event.clientY);
-      this.emphasise(lines.map(keyOf));
+      this.handlers.lineHover(lines.length ? lines.flatMap(l => l.links) : null, event.clientX, event.clientY);
+      this.emphasise(lines);
     });
     canvas.addEventListener('pointerleave', event => {
       this.handlers.lineHover(null);
@@ -853,7 +955,7 @@ export abstract class SceneView {
       if (!start || event.button !== 0 || Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 5) return;
       const id = this.itemAt(event.clientX, event.clientY);
       const lines = !id || id.startsWith('ns:') ? this.linesAt(event.clientX, event.clientY) : [];
-      if (lines.length) this.handlers.explain(lines);
+      if (lines.length) this.handlers.explain(lines.flatMap(l => l.links));
       else this.handlers.select(id);
     });
     // The wheel zooms even over a label.

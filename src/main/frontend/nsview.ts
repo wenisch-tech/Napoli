@@ -4,9 +4,10 @@ import { matchesKind, matchesText } from './filter';
 import { kindIcon } from './icons';
 import { type Crumb, crumbs } from './focus';
 import { control } from './map/curve';
-import type { Box } from './map/layout';
+import type { Box } from './map/plan';
 import { badge, STATE_LABEL } from './states';
 import type { Focus, Link, NamespaceDetail, Neighbour, Overview, State, Workload } from './types';
+import { wayList } from './waychain';
 
 export interface NamespaceHandlers {
   focus(id: string): void;
@@ -60,6 +61,8 @@ export class NamespaceView {
   private pending = 0;
   private query = '';
   private name = '';
+  /** The names of the objects on ways in. */
+  private nodes = new Map<string, string>();
   /** What each box can be found by. */
   private words = new Map<string, Words>();
 
@@ -86,6 +89,7 @@ export class NamespaceView {
     const workloads = detail.workloads;
     const names = new Map(workloads.map(w => [w.id, w.name]));
     this.name = detail.name;
+    this.nodes = new Map(overview.gateways.map(g => [g.id, g.name]));
     const inward = this.outside('in', detail.external.filter(l => names.has(l.to)), l => l.from, l => l.to);
     const outward = this.outside('out', detail.external.filter(l => names.has(l.from)), l => l.to, l => l.from);
 
@@ -143,6 +147,7 @@ export class NamespaceView {
       h('header', { class: 'ns-head' }, h('h1', {}, detail.name), h('p', {}, this.sentence(detail, overview)),
         busy && h('p', {}, 'Lines stop at the wall here. Point at a box or a workload to see which belong together.')),
       this.flow,
+      wayList(focus.ways, overview, this.handlers.focus) || '',
       this.table([...inward, ...outward], names, everything));
     this.observer.observe(this.flow);
     this.filter(this.query);
@@ -182,20 +187,20 @@ export class NamespaceView {
       : n.ingress === 'ALL' ? 'Policy restricts who can reach every workload.'
       : n.egress === 'ALL' ? 'Policy restricts where every workload can connect.'
       : 'Policy restricts some workloads and not others.';
-    const gateways = overview.links.filter(l => l.to === `ns:${n.name}` && l.from.startsWith('gw:') && l.state !== 'BLOCKED')
-      .map(l => overview.gateways.find(g => g.id === l.from)?.name ?? l.from);
+    // Where the ways in start to fan out: the gateways, or the entrances of what needs none.
+    const gateways = [...new Set(detail.external.filter(l => l.from.startsWith('gw:')).map(l => this.nodes.get(l.from) ?? l.from))];
     const inward = n.internetIn === null ? 'Nothing outside the cluster has a way in.'
-      : n.internetIn === 'BLOCKED' ? 'A gateway leads here, but policy blocks it.'
-      : n.internetIn === 'UNKNOWN' ? 'Napoli cannot tell whether the internet can reach it.'
-      : `Reachable from the internet through ${gateways.join(', ')}.`;
+      : n.internetIn === 'BLOCKED' ? 'A way in leads here, but policy blocks it.'
+      : n.internetIn === 'UNKNOWN' ? 'Napoli cannot tell whether the outside can reach it.'
+      : `Reachable from outside through ${gateways.join(', ')}.`;
     const outward = n.pods === 0 ? ''
-      : n.internetOut === 'ALLOWED' ? 'It can reach the internet.'
+      : n.internetOut === 'ALLOWED' ? 'It can reach outside.'
       // The namespace's verdict is also "limited" when its workloads differ, so look at each of them.
-      : n.internetOut === 'LIMITED' ? (detail.workloads.every(w => w.internetOut === 'LIMITED') ? 'It can reach only parts of the internet.'
-        : detail.workloads.some(w => w.internetOut === 'ALLOWED') ? 'Some of its workloads can reach the whole internet, not all of them.'
-        : 'Some of its workloads can reach parts of the internet.')
-      : n.internetOut === 'BLOCKED' ? 'It cannot reach the internet.'
-      : 'Napoli cannot tell whether it can reach the internet.';
+      : n.internetOut === 'LIMITED' ? (detail.workloads.every(w => w.internetOut === 'LIMITED') ? 'It can reach only parts of the outside.'
+        : detail.workloads.some(w => w.internetOut === 'ALLOWED') ? 'Some of its workloads can reach everything outside, not all of them.'
+        : 'Some of its workloads can reach parts of the outside.')
+      : n.internetOut === 'BLOCKED' ? 'It cannot reach outside.'
+      : 'Napoli cannot tell whether it can reach outside.';
     return `${walls} ${inward} ${outward}`;
   }
 
@@ -221,7 +226,7 @@ export class NamespaceView {
     for (const [id, mine] of byId) {
       if (grouped.has(id)) continue;
       const kind = id === 'internet' ? 'internet' : id.startsWith('gw:') ? 'gateway' : 'namespace';
-      const name = id === 'internet' ? 'Internet' : id.startsWith('ns:') ? id.slice(3) : id.replace(/^gw:(svc:)?/, '').replace(/^Ingress:/, 'Ingress ');
+      const name = id === 'internet' ? 'Internet' : id.startsWith('ns:') ? id.slice(3) : this.nodes.get(id) ?? id;
       result.push({ key: `${side}:${id}`, ids: [id], name, kind, links: mine });
     }
     const rank = { gateway: 0, internet: 0, namespace: 1, group: 2 };
@@ -267,7 +272,7 @@ export class NamespaceView {
       services.slice(0, 3).map(s => h('span', { class: 'svc' }, `${s.name}: ${s.ports.join(', ') || 'no ports'}`)),
       h('span', { class: 'sub' }, w.ingressRestricted ? (w.egressRestricted ? 'Restricted in and out' : 'Restricted incoming')
         : w.egressRestricted ? 'Restricted outgoing' : 'Unrestricted'),
-      h('span', { class: 'sub' }, 'To internet ', badge(w.internetOut))));
+      h('span', { class: 'sub' }, 'To outside ', badge(w.internetOut))));
   }
 
   private side(title: string, items: Outside[], names: Map<string, string>, none: string, neighbours: Neighbour[],

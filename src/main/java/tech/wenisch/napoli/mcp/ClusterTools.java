@@ -45,8 +45,8 @@ final class ClusterTools {
     static List<SyncToolSpecification> all(Function<McpTransportContext, ToolScope> scopes) {
         return List.of(
                 tool(scopes, "cluster_overview", "The cluster at a glance: network plugin, every namespace with its "
-                        + "workloads and whether it is restricted or can reach the internet, gateways, and what "
-                        + "could not be read.", object(), ClusterTools::overview),
+                        + "workloads and whether it is restricted or can reach the internet, the ways in from "
+                        + "outside, and what could not be read.", object(), ClusterTools::overview),
                 tool(scopes, "get_namespace", "One namespace: its labels, its workloads with pod labels and ports, "
                         + "services, connections and the policies that apply.",
                         object("namespace", "The namespace's name"), ClusterTools::namespace),
@@ -94,7 +94,8 @@ final class ClusterTools {
             }
             return summary;
         }).toList());
-        result.put("gateways", overview.gateways());
+        result.put("waysInFromOutside", scope.graph().describeWays(MAX_LISTED));
+        result.put("objectsOnTheWaysIn", overview.gateways().stream().limit(MAX_LISTED).toList());
         return result;
     }
 

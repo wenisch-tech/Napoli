@@ -21,9 +21,34 @@ export interface NamespaceSummary {
   internetIn: State | null;
   system: boolean;
   incomplete: boolean;
+  /** Every Service of the namespace, whether or not anything leads to it from outside. */
+  services: ServiceName[];
 }
 
-export interface Gateway { id: string; kind: string; name: string; hosts: string[]; targets: string[] }
+export interface ServiceName { id: string; name: string; targets: string[] }
+
+/** How far along the way in from outside an object stands. */
+export type Level = 'ENTRANCE' | 'GATEWAY' | 'ROUTE' | 'SERVICE';
+
+/** One object on a way in from outside the cluster. */
+export interface Gateway {
+  id: string;
+  level: Level;
+  kind: string;
+  name: string;
+  /** Empty for what belongs to no namespace, such as an IngressClass. */
+  namespace: string;
+  hosts: string[];
+  addresses: string[];
+  tags: string[];
+  details: string[];
+  targets: string[];
+  /** How many gateways stand before this one, for a gateway and its routes. */
+  tier: number;
+}
+
+/** One way in, from "internet" (absent when there is none) to what it ends at. */
+export interface Way { nodes: string[]; state: State }
 export interface Link { from: string; to: string; state: State; ports: string }
 
 export interface Overview {
@@ -78,6 +103,7 @@ export interface Focus {
   inbound: Neighbour[];
   outbound: Neighbour[];
   policies: PolicyRef[];
+  ways: Way[];
 }
 
 export interface Line { effect: 'ALLOW' | 'DENY' | 'LIMIT' | 'UNKNOWN'; ports: string; text: string; policy: PolicyRef | null; rule: string }
@@ -95,6 +121,8 @@ export interface Explanation {
   egress: Side | null;
   ingress: Side | null;
   notes: string[];
+  /** The way in from outside that the answer is about; empty when it is about none. */
+  path: string[];
 }
 
 export interface SessionInfo { username: string; cluster: string; apiUrl: string }

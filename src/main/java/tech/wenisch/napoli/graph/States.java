@@ -23,6 +23,16 @@ final class States {
         return distinct.contains(State.ALLOWED) || distinct.contains(State.LIMITED) ? State.LIMITED : State.UNKNOWN;
     }
 
+    /** What a path amounts to: the least open of its hops. */
+    static State worst(Collection<State> states) {
+        for (State state : new State[]{State.BLOCKED, State.UNKNOWN, State.LIMITED}) {
+            if (states.contains(state)) {
+                return state;
+            }
+        }
+        return State.ALLOWED;
+    }
+
     /** The most open of several ways in: one open door is enough to be reachable. */
     static State mostOpen(Collection<State> states) {
         for (State state : new State[]{State.ALLOWED, State.LIMITED, State.UNKNOWN}) {

@@ -1,13 +1,12 @@
 package tech.wenisch.napoli.graph;
 
 import tech.wenisch.napoli.model.ClusterSnapshot;
-import tech.wenisch.napoli.model.ContainerPort;
+import tech.wenisch.napoli.model.Coverage;
 import tech.wenisch.napoli.model.Pod;
 import tech.wenisch.napoli.model.PolicyKind;
 import tech.wenisch.napoli.model.PolicyObject;
 import tech.wenisch.napoli.model.Route;
 import tech.wenisch.napoli.model.Service;
-import tech.wenisch.napoli.model.ServicePort;
 import tech.wenisch.napoli.policy.Direction;
 import tech.wenisch.napoli.policy.Outcome;
 import tech.wenisch.napoli.policy.PolicyEvaluator;
@@ -27,24 +26,22 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** Turns one snapshot and the evaluator's verdicts into the views the map draws. */
 public class ClusterGraph {
 
+    /** How many ways in a single item's view lists. */
+    private static final int MAX_WAYS = 60;
+
     /** Beyond this many pairs, cross-namespace links are left to the namespace and focus views. */
     private static final long MAX_PAIRS = 400_000;
-
-    private static final Set<String> CONTROLLER_APPS = Set.of("ingress-nginx", "traefik", "haproxy-ingress",
-            "kubernetes-ingress", "contour", "envoy", "envoy-gateway", "kong", "nginx-gateway-fabric");
-
-    private record GatewayNode(String id, String kind, String name, List<String> hosts, List<Exposure> exposures) {
-    }
 
     private final PolicyEvaluator evaluator;
     private final ClusterSnapshot snapshot;
     /** Workload id to its pods, grouped by namespace. */
     private final Map<String, Map<String, List<Pod>>> workloads = new TreeMap<>();
-    private final Map<String, GatewayNode> gateways = new LinkedHashMap<>();
+    private final Ways ways;
     private Views.Overview overview;
 
     public ClusterGraph(ClusterSnapshot snapshot, List<String> internalCidrs) {
@@ -54,122 +51,7 @@ public class ClusterGraph {
         for (Pod pod : snapshot.pods()) {
             workloads.get(pod.namespace()).computeIfAbsent(pod.workloadId(), id -> new ArrayList<>()).add(pod);
         }
-        buildGateways();
-    }
-
-    // ---- gateways -------------------------------------------------------------------------
-
-    private void buildGateways() {
-        List<Pod> controllers = controllers();
-        Map<String, List<Route>> byGateway = new LinkedHashMap<>();
-        for (Route route : snapshot.routes()) {
-            String key = route.kind() + ":" + Objects.toString(route.via(), "default");
-            byGateway.computeIfAbsent(key, k -> new ArrayList<>()).add(route);
-        }
-        byGateway.forEach((key, routes) -> {
-            Route first = routes.getFirst();
-            String id = "gw:" + key;
-            List<Exposure> exposures = new ArrayList<>();
-            for (Route route : routes) {
-                for (Route.Backend backend : route.backends()) {
-                    service(backend.namespace(), backend.service()).ifPresent(
-                            s -> exposures.addAll(exposures(id, s, backend.port(), controllers)));
-                }
-            }
-            String name = switch (first.kind()) {
-                case "Route" -> "OpenShift router";
-                case "HTTPRoute" -> "Gateway " + Objects.toString(first.via(), "");
-                default -> "Ingress" + (first.via() == null ? "" : " " + first.via());
-            };
-            gateways.put(id, new GatewayNode(id, first.kind(), name,
-                    routes.stream().flatMap(r -> r.hosts().stream()).distinct().sorted().toList(), exposures));
-        });
-
-        for (Service service : snapshot.services()) {
-            if (!service.exposedOutsideCluster()) {
-                continue;
-            }
-            String id = "gw:svc:" + service.namespace() + "/" + service.name();
-            List<Exposure> exposures = new ArrayList<>();
-            for (Pod pod : backends(service)) {
-                for (ServicePort port : service.ports()) {
-                    PortSet target = targetPort(pod, port);
-                    Outcome outcome = service.localTrafficPolicy()
-                            ? evaluator.fromInternet(pod) : evaluator.fromUnidentified(pod);
-                    if (!target.isEmpty()) {
-                        exposures.add(new Exposure(id, pod, outcome, target));
-                    }
-                }
-            }
-            gateways.put(id, new GatewayNode(id, service.externalAddresses().isEmpty() ? service.type() : "LoadBalancer",
-                    service.namespace() + "/" + service.name(), service.externalAddresses(), exposures));
-        }
-    }
-
-    /** Pods that look like ingress controllers, the senders of traffic behind an Ingress or Route. */
-    private List<Pod> controllers() {
-        return snapshot.pods().stream()
-                .filter(p -> CONTROLLER_APPS.contains(p.labels().getOrDefault("app.kubernetes.io/name", ""))
-                        && !"admission-webhook".equals(p.labels().get("app.kubernetes.io/component"))
-                        || p.labels().containsKey("ingresscontroller.operator.openshift.io/deployment-ingresscontroller"))
-                .toList();
-    }
-
-    private List<Exposure> exposures(String gatewayId, Service service, String backendPort, List<Pod> controllers) {
-        List<Exposure> result = new ArrayList<>();
-        List<ServicePort> ports = service.ports().stream()
-                .filter(p -> backendPort == null || backendPort.equals(String.valueOf(p.port()))
-                        || backendPort.equals(p.name()) || backendPort.equals(p.targetPort()))
-                .toList();
-        for (Pod pod : backends(service)) {
-            for (ServicePort port : ports) {
-                PortSet target = targetPort(pod, port);
-                if (target.isEmpty()) {
-                    continue;
-                }
-                List<Pod> senders = controllers.stream().filter(c -> !c.hostNetwork()).toList();
-                if (senders.isEmpty()) {
-                    result.add(new Exposure(gatewayId, pod, evaluator.fromUnidentified(pod), target));
-                } else {
-                    senders.forEach(c -> result.add(
-                            new Exposure(gatewayId, pod, evaluator.between(c, pod), target)));
-                }
-            }
-        }
-        return result;
-    }
-
-    private java.util.Optional<Service> service(String namespace, String name) {
-        return snapshot.services().stream()
-                .filter(s -> s.namespace().equals(namespace) && s.name().equals(name))
-                .findFirst();
-    }
-
-    /** The pods behind a service: by selector, or by its endpoints when it has none. */
-    private List<Pod> backends(Service service) {
-        List<Pod> candidates = workloads.getOrDefault(service.namespace(), Map.of()).values().stream()
-                .flatMap(List::stream).toList();
-        if (!service.selector().isEmpty()) {
-            return candidates.stream()
-                    .filter(p -> p.labels().entrySet().containsAll(service.selector().entrySet())).toList();
-        }
-        Set<String> targets = snapshot.endpoints().stream()
-                .filter(e -> e.namespace().equals(service.namespace()) && e.service().equals(service.name()))
-                .map(e -> e.targetPod()).filter(Objects::nonNull).collect(Collectors.toSet());
-        return candidates.stream().filter(p -> targets.contains(p.name())).toList();
-    }
-
-    private static PortSet targetPort(Pod pod, ServicePort port) {
-        if (port.targetPort().matches("\\d+")) {
-            return PortSet.of(port.protocol(), Integer.parseInt(port.targetPort()));
-        }
-        PortSet result = PortSet.EMPTY;
-        for (ContainerPort container : pod.ports()) {
-            if (port.targetPort().equals(container.name()) && container.protocol() == port.protocol()) {
-                result = result.union(PortSet.of(container.protocol(), container.port()));
-            }
-        }
-        return result;
+        this.ways = new Ways(snapshot, evaluator, workloads, internalCidrs);
     }
 
     // ---- overview -------------------------------------------------------------------------
@@ -179,16 +61,7 @@ public class ClusterGraph {
             return overview;
         }
         List<Views.NamespaceSummary> summaries = new ArrayList<>();
-        List<Views.Link> links = new ArrayList<>();
-
-        gateways.values().forEach(gateway -> {
-            links.add(new Views.Link("internet", gateway.id(), State.ALLOWED, ""));
-            gateway.exposures().stream()
-                    .collect(Collectors.groupingBy(e -> e.target().namespace(), TreeMap::new, Collectors.toList()))
-                    .forEach((namespace, exposures) -> links.add(new Views.Link(gateway.id(), "ns:" + namespace,
-                            States.combine(exposures.stream().map(Exposure::state).toList()),
-                            describe(exposures.stream().map(Exposure::relevant).toList()))));
-        });
+        List<Views.Link> links = wayLinks();
 
         workloads.forEach((namespace, members) -> {
             List<Pod> pods = members.values().stream().flatMap(List::stream).toList();
@@ -199,7 +72,6 @@ public class ClusterGraph {
                 links.add(new Views.Link("ns:" + namespace, "internet", internetOut,
                         describe(out.stream().map(o -> o.known().open()).toList())));
             }
-            List<State> in = exposuresInto(namespace).stream().map(Exposure::state).toList();
             summaries.add(new Views.NamespaceSummary(namespace,
                     members.values().stream()
                             .map(p -> new Views.WorkloadName("w:" + p.getFirst().workloadId(),
@@ -207,23 +79,137 @@ public class ClusterGraph {
                                     p.stream().map(Pod::name).toList()))
                             .toList(),
                     pods.size(), walls(members.values(), Direction.INGRESS), walls(members.values(), Direction.EGRESS),
-                    internetOut, in.isEmpty() ? null : States.mostOpen(in), isSystem(namespace),
-                    !snapshot.coverage().unreadableFor(namespace).isEmpty()));
+                    internetOut, internetIn(namespace, waysInto(pods)), isSystem(namespace),
+                    !snapshot.coverage().unreadableFor(namespace).isEmpty(), services(namespace)));
         });
 
         List<String> warnings = new ArrayList<>(snapshot.warnings());
+        missingSources(warnings);
         crossNamespaceLinks(links, warnings);
 
         overview = new Views.Overview(
                 new Views.ClusterInfo(snapshot.cni().label(), snapshot.cni().enforcement().name(), snapshot.takenAt(),
                         warnings, snapshot.coverage().restrictedNamespaces()),
                 summaries,
-                gateways.values().stream()
-                        .map(g -> new Views.Gateway(g.id(), g.kind(), g.name(), g.hosts(), g.exposures().stream()
-                                .map(e -> "w:" + e.target().workloadId()).distinct().toList()))
-                        .toList(),
+                ways.views(),
                 links);
         return overview;
+    }
+
+    /**
+     * The lines along the ways in. Up to the gateway a line says what the first hop permits, further
+     * on what the whole path does. Where nothing gets through, no line is drawn.
+     */
+    private List<Views.Link> wayLinks() {
+        Map<Ways.Edge, List<State>> states = new LinkedHashMap<>();
+        Map<Ways.Edge, List<PortSet>> ports = new LinkedHashMap<>();
+        ways.edges().forEach(e -> states.put(e, new ArrayList<>()));
+        for (Ways.Way way : ways.all()) {
+            if (!way.open()) {
+                continue;
+            }
+            List<String> nodes = nodes(way);
+            if (ways.level(way.path().getLast()) != Views.Level.GATEWAY) {
+                nodes.add("ns:" + way.target().namespace());
+            }
+            for (int i = 1; i < nodes.size(); i++) {
+                String from = nodes.get(i - 1);
+                String to = nodes.get(i);
+                boolean first = from.equals("internet") || ways.level(to) == Views.Level.GATEWAY && !ways.inner(to);
+                State state = first && way.entry() != null ? way.first() : way.state();
+                PortSet relevant = first && way.entry() != null ? way.entry().relevant() : way.relevant();
+                // Into a gateway behind another one the line comes from what names its Service, and says
+                // whether traffic gets as far as its pods.
+                if (ways.inner(to) && ways.level(from) == Views.Level.SERVICE) {
+                    from = nodes.get(i - 2);
+                    Ways.Way feeder = way;
+                    while (feeder.via() != null && !feeder.path().contains(to)) {
+                        feeder = feeder.via();
+                    }
+                    if (feeder.via() != null) {
+                        state = feeder.via().state();
+                        relevant = feeder.via().relevant();
+                    }
+                }
+                Ways.Edge edge = new Ways.Edge(from, to);
+                states.computeIfAbsent(edge, e -> new ArrayList<>()).add(state);
+                ports.computeIfAbsent(edge, e -> new ArrayList<>()).add(relevant);
+            }
+        }
+        List<Views.Link> links = new ArrayList<>();
+        states.forEach((edge, seen) -> {
+            boolean intoNamespace = edge.to().startsWith("ns:");
+            State state;
+            if (seen.isEmpty()) {
+                // Nothing runs behind it, or the route has no way in: the line only says what belongs to what.
+                state = State.ALLOWED;
+            } else {
+                state = intoNamespace ? States.combine(seen) : States.mostOpen(seen);
+            }
+            if (state != State.BLOCKED) {
+                links.add(new Views.Link(edge.from(), edge.to(), state,
+                        describe(ports.getOrDefault(edge, List.of()))));
+            }
+        });
+        return links;
+    }
+
+    /** A way's path, starting outside when it has a way in. */
+    private static List<String> nodes(Ways.Way way) {
+        List<String> nodes = new ArrayList<>();
+        if (way.open()) {
+            nodes.add("internet");
+        }
+        nodes.addAll(way.path());
+        return nodes;
+    }
+
+    private List<Ways.Way> waysInto(Collection<Pod> pods) {
+        Set<Pod> wanted = Set.copyOf(pods);
+        return ways.all().stream().filter(w -> w.open() && wanted.contains(w.target())).toList();
+    }
+
+    /**
+     * Whether outside traffic gets in. Null when nothing exposes it, which is only said when
+     * everything that could have exposed it was read.
+     */
+    private State internetIn(String namespace, List<Ways.Way> into) {
+        State found = into.isEmpty() ? null : States.mostOpen(into.stream().map(Ways.Way::state).toList());
+        boolean unsure = Stream.of(Coverage.Source.PODS, Coverage.Source.SERVICES, Coverage.Source.INGRESSES,
+                        Coverage.Source.ROUTES, Coverage.Source.GATEWAY_ROUTES)
+                .anyMatch(source -> snapshot.coverage().missing(source, namespace));
+        return unsure && (found == null || found == State.BLOCKED) ? State.UNKNOWN : found;
+    }
+
+    /** Every way in from outside, by name, for those who cannot look at the picture. */
+    public List<String> describeWays(int limit) {
+        return ways.all().stream()
+                .filter(w -> w.open() && ways.level(w.path().getLast()) != Views.Level.GATEWAY)
+                .collect(Collectors.groupingBy(
+                        w -> "Outside, " + through(w.path()) + ", " + w.target().workloadId(),
+                        TreeMap::new, Collectors.mapping(Ways.Way::state, Collectors.toList())))
+                .entrySet().stream().limit(limit)
+                .map(e -> e.getKey() + ": " + States.mostOpen(e.getValue()))
+                .toList();
+    }
+
+    private void missingSources(List<String> warnings) {
+        String missing = Stream.of(Coverage.Source.values())
+                .filter(snapshot.coverage()::missingAnywhere)
+                .map(Coverage.Source::label)
+                .collect(Collectors.joining(", "));
+        if (!missing.isEmpty()) {
+            warnings.add("Napoli may not read everything that leads in from outside (" + missing
+                    + "), so ways in can be missing. What cannot be told is shown as unknown.");
+        }
+    }
+
+    private List<Views.ServiceName> services(String namespace) {
+        return snapshot.services().stream()
+                .filter(s -> s.namespace().equals(namespace))
+                .map(s -> new Views.ServiceName("gw:svc:" + namespace + "/" + s.name(), s.name(),
+                        ways.backends(s).stream().map(p -> "w:" + p.workloadId()).distinct().toList()))
+                .toList();
     }
 
     /**
@@ -282,11 +268,6 @@ public class ClusterGraph {
                 || namespace.equals("tigera-operator") || namespace.equals("local-path-storage");
     }
 
-    private List<Exposure> exposuresInto(String namespace) {
-        return gateways.values().stream().flatMap(g -> g.exposures().stream())
-                .filter(e -> e.target().namespace().equals(namespace)).toList();
-    }
-
     // ---- namespace ------------------------------------------------------------------------
 
     public Views.NamespaceDetail namespace(String name) {
@@ -298,15 +279,14 @@ public class ClusterGraph {
         List<Views.Link> links = new ArrayList<>();
         members.forEach((id, pods) -> {
             Pod first = pods.getFirst();
-            List<State> in = exposuresInto(name).stream()
-                    .filter(e -> e.target().workloadId().equals(id)).map(Exposure::state).toList();
+            State in = internetIn(name, waysInto(pods));
             list.add(new Views.Workload("w:" + id, first.workloadKind(), first.workloadName(),
                     pods.stream().map(p -> new Views.PodInfo(p.name(), p.ready(), p.ips())).toList(),
                     first.ports().stream().map(p -> p.protocol() + " " + p.port()
                             + (p.name() == null ? "" : " (" + p.name() + ")")).toList(),
                     evaluator.restricted(first, Direction.INGRESS), evaluator.restricted(first, Direction.EGRESS),
                     States.combine(pods.stream().map(p -> evaluator.toInternet(p).state()).toList()),
-                    in.isEmpty() ? null : States.mostOpen(in),
+                    in,
                     refs(evaluator.policiesFor(first))));
         });
         members.forEach((fromId, from) -> members.forEach((toId, to) -> {
@@ -321,7 +301,7 @@ public class ClusterGraph {
                 .filter(s -> s.namespace().equals(name))
                 .map(s -> new Views.ServiceInfo(s.name(), s.type(),
                         s.ports().stream().map(p -> p.protocol() + " " + p.port() + " to " + p.targetPort()).toList(),
-                        backends(s).stream().map(p -> "w:" + p.workloadId()).distinct().toList()))
+                        ways.backends(s).stream().map(p -> "w:" + p.workloadId()).distinct().toList()))
                 .toList();
         List<Views.PolicyRef> policies = snapshot.policies().stream()
                 .filter(p -> p.namespace().equals(name))
@@ -336,13 +316,7 @@ public class ClusterGraph {
         List<Views.Link> links = new ArrayList<>();
         members.forEach((id, pods) -> {
             String workload = "w:" + id;
-            gateways.values().forEach(gateway -> {
-                List<Exposure> into = gateway.exposures().stream()
-                        .filter(e -> e.target().workloadId().equals(id)).toList();
-                if (!into.isEmpty()) {
-                    add(links, gateway.id(), workload, exposure(into));
-                }
-            });
+            byHead(waysInto(pods)).forEach((head, into) -> add(links, head, workload, exposure(into)));
             add(links, workload, "internet", summarise(pods.stream().map(evaluator::toInternet).toList()));
             workloads.forEach((other, theirs) -> {
                 if (!other.equals(name) && !theirs.isEmpty()) {
@@ -378,11 +352,32 @@ public class ClusterGraph {
         return summarise(outcomes);
     }
 
-    private Summary exposure(List<Exposure> exposures) {
-        State state = States.mostOpen(exposures.stream().map(Exposure::state).toList());
-        State visible = States.mostOpen(exposures.stream()
-                .map(e -> e.outcome().visible().stateFor(e.relevant())).toList());
-        return new Summary(state, visible, describe(exposures.stream().map(Exposure::relevant).toList()));
+    private Summary exposure(List<Ways.Way> into) {
+        State state = States.mostOpen(into.stream().map(Ways.Way::state).toList());
+        State visible = States.mostOpen(into.stream()
+                .map(w -> w.outcome().visible().stateFor(w.relevant())).toList());
+        return new Summary(state, visible == State.ALLOWED && state != State.ALLOWED ? state : visible,
+                describe(into.stream().map(Ways.Way::relevant).toList()));
+    }
+
+    /** Ways grouped by the gateway they pass, or by where they start. */
+    private Map<String, List<Ways.Way>> byHead(List<Ways.Way> into) {
+        return into.stream().collect(Collectors.groupingBy(ways::head, LinkedHashMap::new, Collectors.toList()));
+    }
+
+    /** The distinct paths, each with what policy makes of it, ending at the item. */
+    private List<Views.Way> paths(List<Ways.Way> into, String end) {
+        Map<List<String>, List<State>> found = new LinkedHashMap<>();
+        for (Ways.Way way : into) {
+            List<String> nodes = nodes(way);
+            if (!nodes.getLast().equals(end)) {
+                nodes.add(end);
+            }
+            found.computeIfAbsent(nodes, n -> new ArrayList<>()).add(way.state());
+        }
+        return found.entrySet().stream().limit(MAX_WAYS)
+                .map(e -> new Views.Way(e.getKey(), States.mostOpen(e.getValue())))
+                .toList();
     }
 
     private static String describe(List<PortSet> ports) {
@@ -419,7 +414,7 @@ public class ClusterGraph {
             return internetFocus();
         }
         if (id.startsWith("gw:")) {
-            return gatewayFocus(id);
+            return wayFocus(id);
         }
         List<Pod> pods = podsOf(id);
         boolean whole = id.startsWith("ns:");
@@ -428,15 +423,11 @@ public class ClusterGraph {
 
         List<Views.Neighbour> inbound = new ArrayList<>();
         List<Views.Neighbour> outbound = new ArrayList<>();
+        List<Ways.Way> into = waysInto(pods);
         if (!pods.isEmpty()) {
-            gateways.values().forEach(gateway -> {
-                List<Exposure> into = gateway.exposures().stream()
-                        .filter(e -> pods.contains(e.target())).toList();
-                if (!into.isEmpty()) {
-                    inbound.add(neighbour(gateway.id(), "gateway", gateway.name(), "", exposure(into)));
-                }
-            });
-            outbound.add(neighbour("internet", "internet", "Internet", "",
+            byHead(into).forEach((head, through) -> inbound.add(
+                    neighbour(head, "gateway", ways.name(head), "", exposure(through))));
+            outbound.add(neighbour("internet", "internet", "Outside", "",
                     summarise(pods.stream().map(evaluator::toInternet).toList())));
 
             workloads.forEach((otherNamespace, members) -> {
@@ -468,7 +459,7 @@ public class ClusterGraph {
                 ? pods.stream().flatMap(p -> evaluator.policiesFor(p).stream()).distinct().toList()
                 : evaluator.policiesFor(pods.getFirst());
         return new Views.Focus(id, whole ? "namespace" : "workload", name, namespace, sorted(inbound),
-                sorted(outbound), refs(policies));
+                sorted(outbound), refs(policies), paths(into, id));
     }
 
     private Views.Focus internetFocus() {
@@ -477,25 +468,42 @@ public class ClusterGraph {
         workloads.forEach((namespace, members) -> members.forEach((id, pods) -> inbound.add(neighbour("w:" + id,
                 "workload", pods.getFirst().workloadName(), namespace,
                 summarise(pods.stream().map(evaluator::toInternet).toList())))));
-        gateways.values().forEach(gateway -> outbound.add(neighbour(gateway.id(), "gateway", gateway.name(), "",
-                new Summary(State.ALLOWED, State.ALLOWED, ""))));
-        return new Views.Focus("internet", "internet", "Internet", "", sorted(inbound), sorted(outbound), List.of());
+        List<Ways.Way> open = ways.all().stream().filter(Ways.Way::open).toList();
+        ways.edges().stream().filter(e -> e.from().equals("internet")).map(Ways.Edge::to).distinct().forEach(first -> {
+            List<State> states = open.stream().filter(w -> w.path().getFirst().equals(first))
+                    .map(w -> w.entry() == null ? w.state() : w.first()).toList();
+            State state = states.isEmpty() ? State.ALLOWED : States.mostOpen(states);
+            outbound.add(neighbour(first, "gateway", ways.name(first), "", new Summary(state, state, "")));
+        });
+        return new Views.Focus("internet", "internet", "Outside", "", sorted(inbound), sorted(outbound), List.of(),
+                List.of());
     }
 
-    private Views.Focus gatewayFocus(String id) {
-        GatewayNode gateway = gateways.get(id);
-        if (gateway == null) {
-            throw new NoSuchElementException("That gateway is no longer in the cluster.");
+    /** An entrance, gateway, route or Service: what leads to it from outside and what lies behind it. */
+    private Views.Focus wayFocus(String id) {
+        if (!ways.has(id)) {
+            throw new NoSuchElementException("That is no longer in the cluster.");
+        }
+        List<Ways.Way> through = ways.all().stream().filter(w -> w.path().contains(id)).toList();
+        List<Ways.Way> open = through.stream().filter(Ways.Way::open).toList();
+        List<Views.Neighbour> inbound = new ArrayList<>();
+        if (!open.isEmpty()) {
+            State state = States.mostOpen(open.stream()
+                    .map(w -> w.entry() == null ? w.state() : w.first()).toList());
+            inbound.add(new Views.Neighbour("internet", "internet", "Outside", "", state, null, ""));
         }
         List<Views.Neighbour> outbound = new ArrayList<>();
-        gateway.exposures().stream()
-                .collect(Collectors.groupingBy(e -> e.target().workloadId(), TreeMap::new, Collectors.toList()))
-                .forEach((workload, into) -> outbound.add(neighbour("w:" + workload, "workload",
-                        into.getFirst().target().workloadName(), into.getFirst().target().namespace(),
-                        exposure(into))));
-        return new Views.Focus(id, "gateway", gateway.name(), "",
-                List.of(new Views.Neighbour("internet", "internet", "Internet", "", State.ALLOWED, null, "")),
-                sorted(outbound), List.of());
+        through.stream()
+                .collect(Collectors.groupingBy(w -> w.target().workloadId(), TreeMap::new, Collectors.toList()))
+                .forEach((workload, reached) -> outbound.add(neighbour("w:" + workload, "workload",
+                        reached.getFirst().target().workloadName(), reached.getFirst().target().namespace(),
+                        exposure(reached))));
+        List<Views.Way> paths = new ArrayList<>();
+        through.stream()
+                .collect(Collectors.groupingBy(w -> "w:" + w.target().workloadId(), TreeMap::new, Collectors.toList()))
+                .forEach((end, reached) -> paths.addAll(paths(reached, end)));
+        return new Views.Focus(id, "gateway", ways.name(id), "", inbound, sorted(outbound), List.of(),
+                paths.stream().limit(MAX_WAYS).toList());
     }
 
     private static List<Views.Neighbour> sorted(List<Views.Neighbour> neighbours) {
@@ -513,10 +521,29 @@ public class ClusterGraph {
 
     // ---- explanation ----------------------------------------------------------------------
 
-    private record Sample(Outcome outcome, PortSet relevant, Pod from, Pod to) {
-        State state() {
-            return outcome.known().stateFor(relevant);
+    /** @param way the path this stands for, when it comes from outside */
+    private record Sample(Outcome outcome, PortSet relevant, Pod from, Pod to, State state, Ways.Way way) {
+        Sample(Outcome outcome, PortSet relevant, Pod from, Pod to) {
+            this(outcome, relevant, from, to, outcome.known().stateFor(relevant), null);
         }
+    }
+
+    /** A way from outside, explained at the hop that decides it. */
+    private static Sample sample(Ways.Way way) {
+        // Stopped on the way to the gateway it goes on from: that is the hop to show.
+        if (way.via() != null && way.via().state() == way.state() && way.state() != State.ALLOWED) {
+            Sample before = sample(way.via());
+            return new Sample(before.outcome(), before.relevant(), before.from(), before.to(), way.state(), way);
+        }
+        Ways.Entry entry = way.entry();
+        if (entry != null && entry.into() != null && way.first() == way.state() && way.state() != State.ALLOWED) {
+            return new Sample(entry.outcome(), entry.relevant(), null, entry.into(), way.state(), way);
+        }
+        return new Sample(way.outcome(), way.relevant(), null, way.target(), way.state(), way);
+    }
+
+    private String through(List<String> path) {
+        return path.stream().map(ways::name).collect(Collectors.joining(", then "));
     }
 
     /**
@@ -526,22 +553,38 @@ public class ClusterGraph {
     public Views.Explanation explain(String from, String to) {
         List<Sample> samples = new ArrayList<>();
         List<String> notes = new ArrayList<>();
-        if (from.startsWith("gw:") || (from.equals("internet") && !to.startsWith("gw:"))) {
-            List<Pod> targets = podsOf(to);
-            gateways.values().stream()
-                    .filter(g -> from.equals("internet") || g.id().equals(from))
-                    .flatMap(g -> g.exposures().stream())
-                    .filter(e -> targets.contains(e.target()))
-                    .forEach(e -> samples.add(new Sample(e.outcome(), e.relevant(), null, e.target())));
+        State forced = null;
+        boolean outside = from.equals("internet") || from.startsWith("gw:");
+        if (outside && to.startsWith("gw:")) {
+            // As on the lines: up to the gateway the first hop counts, further on the whole path does.
+            boolean early = ways.level(to) == Views.Level.ENTRANCE
+                    || ways.level(to) == Views.Level.GATEWAY && !ways.inner(to);
+            ways.all().stream()
+                    .filter(w -> w.open() && w.path().contains(to) && (from.equals("internet") || w.path().contains(from)))
+                    .forEach(w -> samples.add(early && w.entry() != null && w.entry().into() != null
+                            ? new Sample(w.entry().outcome(), w.entry().relevant(), null, w.entry().into(),
+                            w.first(), w)
+                            : sample(ways.inner(to) && w.via() != null ? w.via() : w)));
             if (samples.isEmpty()) {
-                notes.add("No Ingress, Route, Gateway or external service leads here, so nothing outside the "
+                boolean open = ways.edges().contains(new Ways.Edge("internet", to));
+                forced = ways.tagged(to, "unseen") ? State.UNKNOWN : open ? State.ALLOWED : State.BLOCKED;
+                notes.add(forced == State.BLOCKED ? "Nothing exposes this to the outside of the cluster."
+                        : "Nothing runs behind it that Napoli can see.");
+            }
+        } else if (outside) {
+            List<Pod> targets = podsOf(to);
+            waysInto(targets).stream().filter(w -> from.equals("internet") || w.path().contains(from))
+                    .forEach(w -> samples.add(sample(w)));
+            if (samples.isEmpty()) {
+                boolean unsure = !targets.isEmpty()
+                        && internetIn(targets.getFirst().namespace(), List.of()) == State.UNKNOWN;
+                forced = unsure ? State.UNKNOWN : null;
+                notes.add(unsure ? "Napoli could not read everything that could publish this, so it cannot tell."
+                        : "No Ingress, Route, Gateway or external service leads here, so nothing outside the "
                         + "cluster has a way in. The result shows what policy would permit if one did.");
                 targets.forEach(t -> samples.add(
                         new Sample(evaluator.fromInternet(t), PortSet.TCP_UDP, null, t)));
             }
-        } else if (from.equals("internet")) {
-            notes.add("This gateway is published outside the cluster. Napoli does not see cloud or "
-                    + "network firewalls in front of it.");
         } else if (to.equals("internet")) {
             podsOf(from).forEach(p -> samples.add(new Sample(evaluator.toInternet(p), PortSet.TCP_UDP, p, null)));
         } else {
@@ -552,12 +595,31 @@ public class ClusterGraph {
         }
 
         if (samples.isEmpty()) {
-            return new Views.Explanation(from, to, from.equals("internet") ? State.ALLOWED : State.BLOCKED, null,
-                    "", "", "", "", null, null, notes);
+            State state = forced != null ? forced : from.equals("internet") ? State.ALLOWED : State.BLOCKED;
+            return new Views.Explanation(from, to, state, null, "", "", "", "", null, null, notes, List.of());
         }
         State open = States.mostOpen(samples.stream().map(Sample::state).toList());
         Sample sample = samples.stream().filter(s -> s.state() == open).findFirst().orElseThrow();
-        State combined = States.combine(samples.stream().map(Sample::state).toList());
+        State combined = forced != null ? forced : States.combine(samples.stream().map(Sample::state).toList());
+        List<String> path = List.of();
+        if (sample.way() != null) {
+            Ways.Way way = sample.way();
+            path = nodes(way);
+            notes.add("In from outside through " + through(way.path()) + ".");
+            if (way.entry() != null && way.entry().into() != null && way.first() == way.state()
+                    && way.state() != State.ALLOWED) {
+                notes.add("It is decided at the first hop, into " + way.entry().into().workloadName() + ".");
+            }
+            if (way.path().stream().anyMatch(n -> ways.tagged(n, "unseen"))) {
+                notes.add("Napoli cannot see what publishes this gateway, so it cannot tell whether the "
+                        + "internet gets in.");
+            }
+            if (way.path().stream().anyMatch(n -> ways.tagged(n, "private"))) {
+                notes.add("The address is private. It is reachable from your network, and from the internet "
+                        + "only if something forwards to it.");
+            }
+            notes.add("Napoli does not see cloud or network firewalls in front of the cluster.");
+        }
         if (samples.stream().map(Sample::state).distinct().count() > 1) {
             notes.add("Not every pod pair behaves the same. This explains the most open one.");
         }
@@ -566,14 +628,15 @@ public class ClusterGraph {
         Outcome outcome = sample.outcome();
         Outcome.Ports ports = outcome.known();
         State visible = outcome.visible().stateFor(sample.relevant());
-        return new Views.Explanation(from, to, combined, visible == sample.state() ? null : visible,
+        return new Views.Explanation(from, to, combined,
+                visible == outcome.known().stateFor(sample.relevant()) ? null : visible,
                 text(ports.allowed().intersect(sample.relevant())),
                 text(ports.limited().intersect(sample.relevant())),
                 text(ports.blocked().intersect(sample.relevant())),
                 text(ports.unknown().intersect(sample.relevant())),
                 side(sample.from(), outcome, Direction.EGRESS),
                 side(sample.to(), outcome, Direction.INGRESS),
-                notes);
+                notes, path);
     }
 
     private static String text(PortSet ports) {

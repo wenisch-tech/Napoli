@@ -1,4 +1,5 @@
-import { Cloud, DoorOpen, List, LogOut, RefreshCw, Search, TriangleAlert, X } from 'lucide';
+import { Cloud, List, LogOut, RefreshCw, Search, TriangleAlert, X } from 'lucide';
+import { aboutButton } from './about';
 import { api, ApiError } from './api';
 import { Assistant } from './assistant/chat';
 import { h, icon, replace } from './dom';
@@ -11,13 +12,15 @@ import { LineTip } from './linetip';
 import { IsoView } from './map/iso';
 import type { SceneHandlers, SceneView } from './map/scene';
 import { SpaceView } from './map/space';
+import { doorOverview, type Floor, focusPlan, overviewPlan } from './map/plan';
 import { MapView } from './map/view';
 import { NamespaceView } from './nsview';
 import { type FilterKey, matching, Outline } from './outline';
 import { nameOf, Panel } from './panel';
 import { mark, themeToggle } from './toggle';
-import { byNamespace, namespaceId, type Trace, Tracer, traceOf } from './trace';
+import { byNamespace, namespaceId, onWays, type Trace, Tracer, traceOf } from './trace';
 import type { Focus, Link, ListedPolicy, NamespaceDetail, Overview, SessionInfo } from './types';
+import { LEVEL_ICON, LEVEL_NAME } from './ways';
 
 const POLL_MS = 30_000;
 
@@ -29,7 +32,7 @@ let signature = '';
 let includeSystem = false;
 /** Otherwise only namespaces are drawn, and one line stands for all connections between two of them. */
 let showWorkloads = false;
-/** Keeps what has nothing to do with the selection in the picture, faded. */
+/** Keeps the whole picture under a selection, faded, instead of drawing the selection on its own. */
 let showUnrelated = false;
 let filters = new Set<FilterKey>();
 let trail: string[] = [];
@@ -43,6 +46,13 @@ let selected: string | null = null;
 let query = '';
 let matches: Match[] = [];
 let shown: Overview | null = null;
+/** The item whose own picture is drawn, or '' for the plan of everything. */
+let pictured = '';
+let chosen: Trace | null = null;
+/** Boxes of many routes that have been opened. */
+const opened = new Set<string>();
+/** What the views draw. */
+let floor: Floor | null = null;
 /** The connections of each workload the search named, which the map's own lines do not show. */
 let peers = new Map<string, string[]>();
 let searches = 0;
@@ -125,20 +135,77 @@ const namespaceView = new NamespaceView(focusHost, {
   back: steps => history.go(-steps)
 });
 /** What stands on an overview for an item: with workloads hidden, its namespace. */
-const onView = (id: string) => (showWorkloads ? id : namespaceId(id));
+const onView = (id: string) => (showWorkloads || pictured ? id : namespaceId(id));
 let traced: string | null = null;
 let latest: Trace | null = null;
+
+/** What the selected item is drawn with: what leads to it, what it talks to, and nothing else. */
+function selectionPlan(trace: Trace, full: Overview): Floor | null {
+  const viewport = map?.viewport() ?? { w: 900, h: 750 };
+  const node = full.gateways.find(g => g.id === trace.id);
+  if (node && (node.level === 'GATEWAY' || node.level === 'ENTRANCE')) {
+    const own = doorOverview(full, node.id);
+    const names = new Set(own.links.filter(l => l.from.startsWith('gw:') && /^(ns|w):/.test(l.to)).map(l => namespaceOf(l.to)));
+    return overviewPlan(own, full.namespaces.filter(n => names.has(n.name)), viewport, showWorkloads);
+  }
+  return focusPlan(trace, full, full.namespaces, showWorkloads, opened);
+}
+
+function planned(): Floor | null {
+  if (!overview || !shown) return null;
+  if (pictured && chosen) return selectionPlan(chosen, overview);
+  const namespaces = visibleNamespaces();
+  return namespaces.length ? overviewPlan(shown, namespaces, map?.viewport() ?? { w: 900, h: 750 }, showWorkloads) : null;
+}
+
+/**
+ * Lays the picture out again and hands it to the views.
+ *
+ * @param fit frame it whole
+ * @param turn let what stays travel to its new place
+ */
+function redraw(fit: boolean, turn: boolean): void {
+  floor = planned();
+  map?.show(floor, fit, turn && base === 'map');
+  map?.mark(found());
+  for (const slot of slots) {
+    slot.stale = true;
+    slot.refit ||= fit;
+    // Only what is on screen can be seen turning; the others are simply built when they are next shown.
+    slot.turn = turn && base !== 'map' && slot === scenes[base];
+  }
+  if (base !== 'map' && !trail.length) openScene(scenes[base] as Slot);
+  applyFilters();
+}
 
 /** Hands the connections of the selection, or of what is pointed at, to the view on screen. */
 function present(trace: Trace | null): void {
   latest = trace;
-  const drawn = trace && !showWorkloads ? byNamespace(trace) : trace;
+  const mine = !!selected && trace?.id === workloadOf(selected);
+  const wanted = mine && !showUnrelated && trace!.id !== 'internet' ? trace!.id : '';
+  // A selection's picture stays while its connections are on the way.
+  if (wanted || !selected || selected === 'internet' || showUnrelated) {
+    if (wanted !== pictured || (wanted && chosen !== trace)) {
+      const another = wanted !== pictured;
+      pictured = wanted;
+      chosen = wanted ? trace : null;
+      redraw(another, true);
+      markSelection(false);
+    }
+  }
+  // Where the picture is the selection's own, everything in it belongs and nothing needs to stand back.
+  const drawn = trace && !showWorkloads && !pictured ? byNamespace(trace) : trace;
   traced = drawn?.id ?? null;
-  // Only a selection takes the rest away. Pointing at something just quietens it, or the picture
-  // would come and go under the pointer.
-  const only = !showUnrelated && !!selected && trace?.id === workloadOf(selected);
-  if (base === 'map') map?.showTrace(drawn, only);
-  else scenes[base].view?.showTrace(drawn, only);
+  const dim = !pictured;
+  if (base === 'map') map?.showTrace(drawn, dim);
+  else scenes[base].view?.showTrace(drawn, dim);
+}
+
+/** A pod keeps its own mark where pods are drawn. */
+function markSelection(reveal: boolean): void {
+  const marked = selected && onView(selected);
+  map?.select(marked, reveal && base === 'map');
+  for (const slot of slots) slot.view?.select(marked, reveal && slot === (base !== 'map' && scenes[base]));
 }
 
 const tracer = new Tracer(present);
@@ -175,20 +242,17 @@ interface Slot<V extends SceneView = SceneView> {
   stale: boolean;
   /** Framed afresh when it is next drawn. */
   refit: boolean;
+  /** What stays travels to its new place when it is next drawn. */
+  turn: boolean;
   create(handlers: SceneHandlers): V;
-  /** Hands the view what only it needs before it is rebuilt. */
-  prepare?(view: V): void;
 }
 
 const isoSlot: Slot<IsoView> = {
-  view: null, host: isoHost, stale: true, refit: false,
-  create: handlers => new IsoView(isoHost, handlers),
-  prepare: view => {
-    view.routes = map?.lines ?? [];
-  }
+  view: null, host: isoHost, stale: true, refit: false, turn: false,
+  create: handlers => new IsoView(isoHost, handlers)
 };
 const spaceSlot: Slot<SpaceView> = {
-  view: null, host: spaceHost, stale: true, refit: false,
+  view: null, host: spaceHost, stale: true, refit: false, turn: false,
   create: handlers => new SpaceView(spaceHost, handlers)
 };
 const scenes = { iso: isoSlot, space: spaceSlot };
@@ -197,15 +261,18 @@ const slots = [isoSlot, spaceSlot] as Slot[];
 // ---- selection ---------------------------------------------------------------------------
 
 function select(id: string | null, reveal = false): void {
+  // A box of many routes opens rather than being chosen.
+  if (id?.startsWith('group:')) {
+    opened.add(id);
+    redraw(false, true);
+    return;
+  }
   selected = id;
   lineTip.hide();
   pinTrace();
-  // What was being pointed at needs no new lines when it is selected, only the rest taken away.
+  // What was being pointed at needs no new lines when it is selected.
   if (id && latest?.id === workloadOf(id)) present(latest);
-  // A pod keeps its own mark where pods are drawn.
-  const marked = id && onView(id);
-  map?.select(marked, reveal && base === 'map');
-  for (const slot of slots) slot.view?.select(marked, reveal && slot === (base !== 'map' && scenes[base]));
+  markSelection(reveal);
   showSelection();
   context();
 }
@@ -222,8 +289,15 @@ function pinTrace(): void {
 
 /** What the selection is, in words. */
 function described(id: string): { symbol: Node; name: string; kind: string } {
-  if (id === 'internet') return { symbol: icon(Cloud), name: 'Internet', kind: 'Outside the cluster' };
-  if (id.startsWith('gw:')) return { symbol: icon(DoorOpen), name: nameOf(id, overview), kind: 'Gateway' };
+  if (id === 'internet') return { symbol: icon(Cloud), name: 'Outside', kind: 'Everything outside the cluster' };
+  if (id.startsWith('gw:')) {
+    const node = overview?.gateways.find(g => g.id === id);
+    return {
+      symbol: icon(node ? LEVEL_ICON[node.level] : LEVEL_ICON.GATEWAY), name: nameOf(id, overview),
+      kind: !node ? 'Way in' : node.level === 'SERVICE' ? `Service in ${node.namespace}`
+        : node.level === 'ENTRANCE' ? `${LEVEL_NAME.ENTRANCE}, ${node.kind}` : node.kind
+    };
+  }
   if (id.startsWith('ns:')) return { symbol: kindIcon('Namespace', false), name: id.slice(3), kind: 'Namespace' };
   if (id.startsWith('p:')) return { symbol: kindIcon('Pod', false), name: podName(id), kind: `Pod in ${namespaceOf(id)}` };
   return { symbol: kindIcon(kindOf(id), false), name: nameOf(id, overview), kind: `${kindOf(id)} in ${namespaceOf(id)}` };
@@ -334,9 +408,8 @@ function openScene(slot: Slot): void {
     slot.host.append(legend());
   }
   if (slot.stale) {
-    slot.prepare?.(slot.view);
-    slot.view.show(map?.plan ?? null, shown, slot.refit);
-    slot.stale = slot.refit = false;
+    slot.view.show(floor, slot.refit, slot.turn);
+    slot.stale = slot.refit = slot.turn = false;
     applyFilters();
     slot.view.mark(found());
     slot.view.select(selected && onView(selected));
@@ -371,10 +444,10 @@ async function arrive(place: Place): Promise<void> {
     ]);
     if (request !== focusRequest) return;
     if (inside && overview) namespaceView.show(focus, inside, overview, crumbs(), BASES[base].name);
-    else focusView.show(focus, crumbs(), BASES[base].name);
+    else focusView.show(focus, overview, crumbs(), BASES[base].name);
     filterFocus();
     panel.details(focus, { pod: selected?.startsWith('p:') && workloadOf(selected) === focus.id ? selected : null });
-    document.title = `${focus.name} (${TYPE_LABEL[focus.type].toLowerCase()}) · Napoli`;
+    document.title = focus.type === 'gateway' ? `${focus.name} · Napoli` : `${focus.name} (${TYPE_LABEL[focus.type].toLowerCase()}) · Napoli`;
   } catch (error) {
     fail(error);
     if (request === focusRequest) focusView.message((error as Error).message, crumbs(), BASES[base].name);
@@ -431,7 +504,8 @@ async function findPeers(): Promise<void> {
   }
   const found = await Promise.all(named.map(async id => {
     try {
-      const found: [string, string[]] = [id, [...traceOf(await api<Focus>(`/api/focus?id=${encodeURIComponent(id)}`)).peers.keys()]];
+      const trace = traceOf(await api<Focus>(`/api/focus?id=${encodeURIComponent(id)}`));
+      const found: [string, string[]] = [id, [...trace.peers.keys(), ...onWays(trace)]];
       return found;
     } catch {
       return null; // Its namespace's lines are used instead.
@@ -461,7 +535,7 @@ function drawMap(fit: boolean): void {
   if (namespaces.length === 0) {
     replace(note, h('h2', {}, query ? 'Nothing matches' : 'No namespaces to show'),
       h('p', {}, query
-        ? 'No namespace, workload, pod or gateway has that in its name. Press Escape to clear the search.'
+        ? 'Nothing has that in its name. Press Escape to clear the search.'
           + (outline.policyHits(query) ? ' Policies with that name are listed at the bottom left.' : '')
         : overview.namespaces.length
           ? 'Only system namespaces are here. Turn on “Show system namespaces” at the top right to see them.'
@@ -471,15 +545,8 @@ function drawMap(fit: boolean): void {
   lineTip.reset();
   // On narrow screens the panel lies under the map and decides its height, so it is filled first.
   if (!trail.length && !selected) panel.summary(namespaces);
-  // A search shows the system namespaces it named.
-  map?.show(shown, includeSystem || !!query, fit, showWorkloads);
-  map?.mark(found());
-  for (const slot of slots) {
-    slot.stale = true;
-    slot.refit ||= fit;
-  }
-  if (base !== 'map' && !trail.length) openScene(scenes[base] as Slot);
-  applyFilters();
+  if (!selected) pictured = '';
+  redraw(fit, false);
   if (selected) select(selected);
   else pinTrace();
 }
@@ -617,7 +684,7 @@ function viewOptions(): HTMLDetailsElement {
         showWorkloads = checked;
         drawMap(true);
       }),
-      option('Show unrelated workloads', 'Keep what has nothing to do with the selection, faded', checked => {
+      option('Show unrelated workloads', 'Keep the whole picture under a selection, with the rest faded', checked => {
         showUnrelated = checked;
         present(latest);
       })));
@@ -690,6 +757,7 @@ async function start(): Promise<void> {
     updated,
     h('button', { type: 'button', class: 'icon-button', 'aria-label': 'Read the cluster again', title: 'Read the cluster again', onclick: () => void load(true) }, icon(RefreshCw)),
     themeToggle(),
+    aboutButton(),
     h('span', { class: 'who', title: session.username }, session.username),
     h('button', { type: 'button', class: 'icon-button', 'aria-label': 'Sign out', title: 'Sign out', onclick: () => void signOut() }, icon(LogOut)));
 

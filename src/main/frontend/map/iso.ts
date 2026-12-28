@@ -1,28 +1,22 @@
 import { MOUSE, OrthographicCamera, TOUCH, Vector3 } from 'three';
-import type { Link } from '../types';
-import type { Floor, RoomBox } from './layout';
-import { QUIET_ABOVE } from './palette';
+import type { RoomBox } from './plan';
 import { type SceneHandlers, SceneView } from './scene';
-
-/** A connection as the flat map routes it, in right angles between the rooms. */
-export interface FloorRoute { link: Link; points: [number, number][] }
 
 /** True isometric: the same angle to all three axes. */
 const DIRECTION = new Vector3(1, 1, 1).normalize();
 /** Walls are low enough to see into every room. */
-const RISE = 0.6;
+const RISE = 0.3;
+/** How much higher each level of the way in stands than the one it leads to. */
+const STEP = 80;
 /** With no more rooms than this, every one shows its pods from the start. */
 const ALL_PODS = 30;
 
-/** The floor plan on one level, seen at a fixed isometric angle like an architecture diagram. */
+/** The floor plan seen at a fixed isometric angle like an architecture diagram. */
 export class IsoView extends SceneView {
   protected readonly camera = new OrthographicCamera(-1, 1, 1, -1, -100000, 100000);
-  /** The map's lines, laid flat on the floor. */
-  routes: FloorRoute[] = [];
 
   constructor(host: HTMLElement, handlers: SceneHandlers) {
     super(host, handlers, 'Cluster seen isometrically. Arrow keys move, plus and minus zoom, 0 shows everything.');
-    this.onTop = true;
     this.start();
     this.controls.enableRotate = false;
     this.controls.mouseButtons = { LEFT: MOUSE.PAN, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.PAN };
@@ -33,27 +27,12 @@ export class IsoView extends SceneView {
     this.controls.screenSpacePanning = false;
   }
 
-  protected stack(floor: Floor): void {
-    const flat = (x: number, y: number, w: number, d: number, h: number) =>
-      ({ centre: new Vector3(x + w / 2, h / 2, y + d / 2), w, h, d });
-    const { internet } = floor;
-    this.stacked.set('internet', flat(internet.x, internet.y, internet.w, internet.h, 14));
-    for (const g of floor.gateways) this.stacked.set(g.gateway.id, flat(g.x, g.y, g.w, g.h, 34));
+  protected step(): number {
+    return STEP;
   }
 
   protected rise(): number {
     return RISE;
-  }
-
-  protected arch(from: Vector3, to: Vector3): number {
-    return Math.min(260, 50 + from.distanceTo(to) * 0.1);
-  }
-
-  protected baseLines(): { points: Vector3[]; link: Link; fade: number }[] {
-    const fade = this.routes.length > QUIET_ABOVE ? 0.55 : 0;
-    return this.routes.map(route => ({
-      points: distinct(route.points).map(([x, z]) => new Vector3(x, 6, z)), link: route.link, fade
-    }));
   }
 
   protected nearEnough(room: RoomBox): boolean {
@@ -117,9 +96,4 @@ export class IsoView extends SceneView {
     Object.assign(this.camera, { left: -width / 2, right: width / 2, top: height / 2, bottom: -height / 2 });
     this.camera.updateProjectionMatrix();
   }
-}
-
-/** Takes repeated points out of a route, so that its dashes and arrow head come out right. */
-function distinct(points: [number, number][]): [number, number][] {
-  return points.filter((p, i) => i === 0 || Math.hypot(p[0] - points[i - 1]![0], p[1] - points[i - 1]![1]) > 0.5);
 }

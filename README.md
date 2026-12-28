@@ -10,8 +10,8 @@
 ![A walkthrough of Napoli: the 3D, isometric and map views, creating a policy and asking the assistant](docs/img/napoli-demo.gif)
 
 Sign in with your own cluster credentials and get a floor plan of the cluster: namespaces are rooms,
-isolation is a wall, and lines show which traffic your network policies permit. Every verdict names the rules
-that decided it.
+isolation is a wall, and the ways in from outside hang above them as doors. Lines show which traffic your
+network policies permit, and every verdict names the rules that decided it.
 
 **Napoli is in early development.** Expect rough edges, and changes from one release to the next.
 
@@ -20,12 +20,12 @@ that decided it.
 
 ## What you can do
 
-- **See the whole cluster** in 3D, isometric or as a flat map, from the internet through gateways to
-  namespaces. Marks run along each line from sender to receiver.
-- **Follow one thing.** Select a namespace, workload or gateway and only what it is connected to stays. Point
-  at a line for its ports and rules, or open **Details** to list everything that comes in and goes out.
+- **See the whole cluster** in 3D, isometric or as a flat map: which namespaces each gateway, load balancer
+  or node port leads to, and which can reach outside.
+- **Follow one thing.** Select a namespace or workload and the picture is redrawn around it: the way in from
+  entrance to route above, who can reach it on one side and what it can reach on the other.
 - **Show as much as you need.** Workloads, system namespaces and unrelated items are each one switch. Search
-  by name, or pick out what is exposed to the internet, can reach it or is unprotected.
+  by name, or pick out what is reachable from outside, can reach it or is unprotected.
 - **Change policies** with a plain-language form or as YAML. See which connections would open or close before
   you create, edit or delete anything.
 - **Ask an assistant**, connected to an OpenAI-compatible model of your choice. It explains the cluster and

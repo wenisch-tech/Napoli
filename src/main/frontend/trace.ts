@@ -1,28 +1,65 @@
 import { api } from './api';
 import { namespaceOf, workloadOf } from './ids';
-import type { Focus, Neighbour, State } from './types';
+import type { Focus, Link, Neighbour, State, Way } from './types';
 
 /** Who can reach the traced item (`in`) and what it can reach (`out`). */
 export interface Peer { in?: State; out?: State }
 
-export interface Trace { id: string; name: string; peers: Map<string, Peer> }
+export interface Trace {
+  id: string;
+  name: string;
+  peers: Map<string, Peer>;
+  /** The ways in from outside that lead to or through the item, object by object. */
+  ways: Way[];
+}
 
-/** Gateways through which the outside gets to the traced item. */
-export const waysIn = (trace: Trace) => [...trace.peers].filter(([id, peer]) => id.startsWith('gw:') && peer.in).map(([id]) => id);
+/** One stretch of a way in, drawn as a line of its own. */
+export interface Hop extends Link {
+  /** It only says what belongs to what: nothing from outside gets in this way. */
+  closed: boolean;
+}
+
+/** Every object on the traced item's ways in, the item itself among them. */
+export const onWays = (trace: Trace) => new Set(trace.ways.flatMap(w => w.nodes));
+
+/** Whether outside traffic reaches the traced item over one of its ways. */
+export const fromOutside = (trace: Trace) => trace.ways.some(w => w.nodes[0] === 'internet' && w.state !== 'BLOCKED');
 
 /**
- * What a picture narrowed to a trace still shows: the item, what it connects to, and the namespaces
- * those are in. The way in from outside does not end at the gateway, so the internet stays with it.
+ * The stretches to draw for the traced item's ways. A way that policy stops is in colour up to where
+ * its first hop ends and closed after that, so it can be seen how far the traffic gets.
+ *
+ * @param links the lines of the overview, which say what the first hop of each way permits
  */
-export function around(trace: Trace): (id: string) => boolean {
-  const items = new Set([trace.id, ...trace.peers.keys()]);
-  if (waysIn(trace).length) items.add('internet');
-  const holding = new Set([...items].filter(id => id.startsWith('w:')).map(id => `ns:${namespaceOf(id)}`));
-  return id => {
-    const one = workloadOf(id);
-    // A namespace that is related as a whole brings its workloads with it.
-    return items.has(one) || holding.has(one) || (one.startsWith('w:') && items.has(`ns:${namespaceOf(one)}`));
-  };
+export function hops(trace: Trace, links: Link[]): Hop[] {
+  const known = new Map(links.map(l => [`${l.from} ${l.to}`, l]));
+  const found = new Map<string, Hop>();
+  for (const way of trace.ways) {
+    const closed = way.nodes[0] !== 'internet';
+    way.nodes.slice(1).forEach((to, i) => {
+      // A gateway behind a Service is drawn hanging from what names the Service, so that no line turns
+      // back out of the rooms.
+      const from = way.nodes[i]!.startsWith('gw:svc:') && to.startsWith('gw:gate:') ? way.nodes[i - 1]! : way.nodes[i]!;
+      const key = `${from} ${to}`;
+      const first = from === 'internet' || (from.startsWith('gw:in:') && to.startsWith('gw:gate:'));
+      const passed = closed ? undefined
+        : first ? known.get(key)?.state ?? (way.state === 'BLOCKED' ? undefined : way.state)
+          : way.state === 'BLOCKED' ? undefined : way.state;
+      const state = passed ?? 'ALLOWED';
+      const before = found.get(key);
+      if (!before || (before.closed && passed)
+        || (before.closed === !passed && OPENNESS.indexOf(state) > OPENNESS.indexOf(before.state))) {
+        found.set(key, { from, to, state, ports: known.get(key)?.ports ?? '', closed: !passed });
+      }
+    });
+  }
+  return [...found.values()];
+}
+
+/** Whether a line has something to do with the traced item. */
+export function touches(links: Link[], trace: Trace, onWay: Set<string>): boolean {
+  return links.some(l => l.from === trace.id || l.to === trace.id
+    || (onWay.has(l.to) && (l.from === 'internet' || onWay.has(l.from))));
 }
 
 /** Workloads and pods stand in their namespace while only namespaces are drawn. */
@@ -42,7 +79,10 @@ export function byNamespace(trace: Trace): Trace {
     const known = peers.get(key);
     peers.set(key, { in: moreOpen(known?.in, peer.in), out: moreOpen(known?.out, peer.out) });
   }
-  return { id, name: trace.name, peers };
+  const ways = trace.ways.map(way => ({
+    ...way, nodes: way.nodes.map(namespaceId).filter((node, i, all) => node !== all[i - 1])
+  }));
+  return { id, name: trace.name, peers, ways };
 }
 
 export function traceOf(focus: Focus): Trace {
@@ -55,7 +95,7 @@ export function traceOf(focus: Focus): Trace {
   };
   add(focus.inbound, 'in');
   add(focus.outbound, 'out');
-  return { id: focus.id, name: focus.name, peers };
+  return { id: focus.id, name: focus.name, peers, ways: focus.ways };
 }
 
 /** Fetches the connections of the selected item, or of whatever the pointer rests on. */
@@ -132,14 +172,24 @@ export class Tracer {
 
 /** One line that says what the highlighted connections are. */
 export function describe(trace: Trace, hidden: number): string {
+  const onWay = onWays(trace);
   let into = 0;
   let out = 0;
-  for (const peer of trace.peers.values()) {
-    if (peer.in) into++;
-    if (peer.out) out++;
+  for (const [id, peer] of trace.peers) {
+    // What stands on a way in is the way, not somebody who connects.
+    if (peer.in && !id.startsWith('gw:') && id !== 'internet') into++;
+    if (peer.out && !(trace.id.startsWith('gw:') && onWay.has(id))) out++;
   }
   const rest = hidden ? ` (${hidden} not shown here)` : '';
-  return `${trace.name}: ${into} can reach it, it can reach ${out}${rest}. Marks move from sender to receiver; blocked paths are not drawn.`;
+  const way = fromOutside(trace) ? 'reachable from outside; ' : '';
+  const stopped = !fromOutside(trace) && trace.ways.some(w => w.nodes[0] === 'internet');
+  const says = trace.id === 'internet' ? `${out} ways in, ${into} can reach it`
+    : trace.id.startsWith('gw:') ? (fromOutside(trace) ? 'reachable from outside'
+      : stopped ? 'a way in leads through it, but policy blocks it' : 'no way in from outside leads through it')
+      : `${way}${into} can reach it, it can reach ${out}`;
+  const grey = trace.ways.some(w => w.state === 'BLOCKED' || w.nodes[0] !== 'internet');
+  return `${trace.name}: ${says}${rest}. Marks move from sender to receiver; `
+    + `${grey ? 'grey lines carry nothing.' : 'blocked paths are not drawn.'}`;
 }
 
 export function tagText(peer: Peer): string {

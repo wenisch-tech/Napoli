@@ -42,7 +42,7 @@ class PolicyPreviewTest {
         var result = preview("legacy", "deny", "{podSelector: {}, policyTypes: [Ingress]}");
         assertThat(result.changes()).isNotEmpty().allMatch(c -> c.effect() == PolicyPreview.Effect.CLOSES
                 && c.after() == State.BLOCKED);
-        assertThat(result.changes()).anyMatch(c -> c.from().equals("gw:svc:legacy/monolith")
+        assertThat(result.changes()).anyMatch(c -> c.from().equals("gw:in:legacy/monolith")
                 && c.to().equals("w:legacy/Deployment/monolith"));
         assertThat(result.warnings()).isEmpty();
     }

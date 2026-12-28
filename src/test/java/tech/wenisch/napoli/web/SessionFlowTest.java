@@ -141,6 +141,21 @@ class SessionFlowTest {
         assertThat(named(map.path("gateways"), "name", "Ingress nginx").path("targets").toString())
                 .contains("w:shop/Deployment/web");
 
+        // Every way in is the path it takes, and a ClusterIP Service alone is none.
+        assertThat(map.path("links").valueStream().filter(l -> l.path("from").asString().equals("internet"))
+                .map(l -> l.path("to").asString()))
+                .containsExactlyInAnyOrder("gw:in:ingress-nginx/ingress-nginx", "gw:in:legacy/monolith",
+                        "gw:in:envoy-gateway-system/envoy-intranet", "gw:in:sandbox/scratch-debug");
+        assertThat(named(map.path("gateways"), "id", "gw:gate:ingress:traefik").path("tags").toString())
+                .contains("not-exposed");
+        assertThat(named(map.path("gateways"), "id", "gw:route:HTTPRoute:shop/api-docs").path("tags").toString())
+                .contains("not-accepted");
+        assertThat(named(map.path("gateways"), "id", "gw:in:envoy-gateway-system/envoy-intranet").path("tags")
+                .toString()).contains("private");
+        assertThat(named(map.path("gateways"), "id", "gw:route:TCPRoute:data/postgres").path("tags").toString())
+                .contains("blocked");
+        assertThat(named(map.path("namespaces"), "name", "data").path("internetIn").asString()).isEqualTo("BLOCKED");
+
         JsonNode focus = browser.json("/api/focus?id=w:shop/Deployment/api");
         assertThat(named(focus.path("inbound"), "name", "web").path("state").asString()).isEqualTo("LIMITED");
         assertThat(named(focus.path("outbound"), "name", "postgres").path("ports").asString()).isEqualTo("TCP 5432");
@@ -151,6 +166,14 @@ class SessionFlowTest {
         assertThat(why.path("egress").path("lines").toString()).contains("no-egress");
         assertThat(why.path("ingress").path("lines").toString()).contains("postgres");
 
+        // Traffic gets as far as the gateway, and policy stops it behind the route.
+        assertThat(browser.json("/api/explain?from=internet&to=gw:gate:gateway:envoy-gateway-system/intranet")
+                .path("state").asString()).isEqualTo("ALLOWED");
+        for (String beyond : List.of("gw:route:HTTPRoute:payments/checkout", "gw:svc:payments/checkout")) {
+            assertThat(browser.json("/api/explain?from=internet&to=" + beyond).path("state").asString())
+                    .as(beyond).isEqualTo("BLOCKED");
+        }
+
         assertThat(browser.json("/api/policy?kind=NETWORK_POLICY&namespace=data&name=postgres").path("yaml")
                 .asString()).contains("kind: NetworkPolicy");
         var shop = browser.json("/api/namespaces/shop");
@@ -160,7 +183,7 @@ class SessionFlowTest {
                 .map(l -> l.path("from").asString() + " > " + l.path("to").asString()))
                 .contains("w:shop/Deployment/api > ns:data")
                 .noneMatch(l -> l.startsWith("ns:sandbox > w:shop"));
-        for (String id : List.of("internet", "ns:shop", "gw:Ingress:nginx", "gw:svc:legacy/monolith")) {
+        for (String id : List.of("internet", "ns:shop", "gw:gate:ingress:nginx", "gw:in:legacy/monolith")) {
             assertThat(browser.json("/api/focus?id=" + id).path("id").asString()).isEqualTo(id);
         }
     }
@@ -177,6 +200,23 @@ class SessionFlowTest {
         assertThat(map.path("namespaces")).hasSize(1);
         assertThat(named(map.path("namespaces"), "name", "shop").path("internetOut").asString()).isEqualTo("BLOCKED");
         assertThat(browser.get("/api/namespaces/data").statusCode()).isEqualTo(404);
+        // The controller behind shop's Ingress is in a namespace this account cannot see.
+        assertThat(named(map.path("namespaces"), "name", "shop").path("internetIn").asString()).isEqualTo("UNKNOWN");
+        assertThat(named(map.path("gateways"), "id", "gw:gate:ingress:nginx").path("tags").toString())
+                .contains("unseen");
+    }
+
+    @Test
+    void withoutServicesAndRoutesNothingIsCalledNotExposed() throws Exception {
+        Browser browser = new Browser();
+        assertThat(browser.signIn("no-routing").statusCode()).isEqualTo(200);
+
+        JsonNode map = browser.json("/api/map");
+        assertThat(named(map.path("namespaces"), "name", "shop").path("internetIn").asString()).isEqualTo("UNKNOWN");
+        assertThat(named(map.path("namespaces"), "name", "batch").path("internetIn").asString()).isEqualTo("UNKNOWN");
+        assertThat(map.path("gateways")).isEmpty();
+        assertThat(map.path("cluster").path("warnings").toString())
+                .contains("Services", "Ingresses", "Gateways", "Gateway API routes");
     }
 
     @Test

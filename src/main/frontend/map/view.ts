@@ -1,17 +1,17 @@
+/** The plan seen from straight above. */
 import { DoubleSide, Mesh, MeshBasicMaterial, OrthographicCamera, Scene, WebGLRenderer } from 'three';
-import { Cloud, DoorOpen, Maximize, Minus, Plus } from 'lucide';
+import { Cloud, Maximize, Minus, Plus } from 'lucide';
 import { h, icon, replace } from '../dom';
 import { kindIcon } from '../icons';
 import { podId, workloadOf } from '../ids';
 import { mark, STATE_LABEL } from '../states';
-import { around, describe, tagText, type Trace, waysIn } from '../trace';
-import type { Link, NamespaceDetail, Overview, State, Workload } from '../types';
+import { describe, onWays, tagText, touches, type Trace } from '../trace';
+import type { Gateway, Link, NamespaceDetail, State, Workload } from '../types';
+import { isClosed, LEVEL_ICON, TAG_HELP, tagWords } from '../ways';
 import { Batch, type Point } from './batch';
-import type { FloorRoute } from './iso';
-import { beside, connector } from './curve';
 import { animate, marks, reducedMotion } from './flow';
-import { type Box, type Floor, HEAD, LANE, layout, type RoomBox, TILE_GAP, type TileBox } from './layout';
-import { faded, type Palette, palette, QUIET_ABOVE, stateColor } from './palette';
+import { faded, type Palette, palette, stateColor } from './palette';
+import { between, type Box, type Floor, type Line, moved, places, type RoomBox, type TileBox, unsure, type Viewport } from './plan';
 
 export interface MapHandlers {
   /** An item was chosen; null when the empty floor was. */
@@ -25,12 +25,9 @@ export interface MapHandlers {
   detail(namespace: string): Promise<NamespaceDetail>;
 }
 
-interface Route { link: Link; points: Point[] }
-
-const DOOR = 36;
+/** Half the width of the gap a line passes through in a wall. */
+const DOOR = 11;
 const NEAR = 1.35;
-/** Below this the connections inside a room would cross its heading. */
-const INNER = 1;
 const FAR = 0.36;
 /** Below this there is room for a name only. */
 const TINY = 0.16;
@@ -39,8 +36,22 @@ const SPACING = 64;
 const SPEED = 36;
 /** No more marks than this, whatever the size of the cluster. */
 const MARKS = 4000;
+/** How long a picture takes to turn into the next. */
+export const TURN = 520;
+export const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 
-const keyOf = (link: Link) => `${link.from} ${link.to} ${link.state}`;
+/** Everything known about an object, for whoever rests the pointer on it. */
+const explained = (node: Gateway) => [`${node.kind} ${node.name}`, ...node.addresses, ...node.hosts,
+  ...tagWords(node).map(t => `${t.word}: ${TAG_HELP[t.tag]}`), ...node.details].join('\n');
+
+/** A private address is said with the address itself; only what is out of the ordinary gets a tag. */
+export const chipsOf = (node: Gateway | null) => (node ? tagWords(node).filter(t => t.tag !== 'private') : []);
+
+const chips = (node: Gateway | null) => {
+  const words = chipsOf(node);
+  return words.length > 0 && h('span', { class: 'chips' },
+    words.map(t => h('span', { class: `chip chip-${t.tag}` }, t.word)));
+};
 
 export class MapView {
   private readonly renderer: WebGLRenderer;
@@ -50,36 +61,32 @@ export class MapView {
   private readonly labels = h('div', { class: 'map-labels' });
   private readonly surface = h('div', { class: 'map-surface', tabindex: '0', 'aria-label': 'Cluster floor plan. Arrow keys move, plus and minus zoom, 0 shows everything.' });
 
+  /** What is drawn: the plan itself, or a moment on the way to it. */
   private floor: Floor | null = null;
-  private overview: Overview | null = null;
-  private routes: Route[] = [];
-  private innerRoutes: Route[] = [];
+  private plan: Floor | null = null;
   private details = new Map<string, NamespaceDetail>();
   private loading = new Set<string>();
-  /** Keys of the connections under the pointer. */
-  private hovered = new Set<string>();
+  /** The lines under the pointer. */
+  private hovered = new Set<Line>();
   /** The lines marks travel along, as last painted. */
   private flows: { points: Point[]; color: string }[] = [];
   private readonly moving: Mesh;
   private matches: Set<string> | null = null;
   private trace: Trace | null = null;
-  /** While the picture is narrowed to the trace: what is left of it. */
-  private left: ((id: string) => boolean) | null = null;
+  /** Whether what has nothing to do with the trace stands back. */
+  private dimming = false;
   private readonly readout = h('p', { class: 'readout', role: 'status', hidden: true });
   private was: string | null = null;
   private selected: string | null = null;
   private found = new Set<string>();
-  /** The curves of the traced item, so that they can be pointed at like other lines. */
-  private curves: Route[] = [];
   private scale = 1;
   /** A fit asked for while hidden happens when the map is next shown. */
   private unfitted = false;
-  /** Shape of the viewport when last visible; the plan is laid out again while the map is hidden. */
-  private aspect = 8 / 7;
   private center: Point = [0, 0];
   private pointers = new Map<number, Point>();
   private dragged = false;
   private frame = 0;
+  private turning = 0;
   private colors = palette();
 
   constructor(private readonly host: HTMLElement, private readonly handlers: MapHandlers) {
@@ -113,41 +120,67 @@ export class MapView {
     });
   }
 
-  /** The floor plan as last laid out, which the layered view shares. */
-  get plan(): Floor | null {
-    return this.floor;
+  /** The room there is to draw in, for whoever lays the plan out. */
+  viewport(): Viewport | null {
+    const room = this.host.clientWidth ? this.host : this.host.parentElement;
+    return room?.clientWidth && room.clientHeight ? { w: room.clientWidth, h: room.clientHeight } : null;
   }
 
-  /** The connections between rooms and gateways, as routed over that plan. */
-  get lines(): FloorRoute[] {
-    return this.routes;
-  }
-
-  show(overview: Overview, includeSystem: boolean, fit: boolean, workloads = true): void {
-    const namespaces = overview.namespaces.filter(n => includeSystem || !n.system);
-    this.overview = overview;
-    this.details.clear();
-    this.loading.clear();
-    this.innerRoutes = [];
+  /**
+   * Draws a plan.
+   *
+   * @param fit frame it whole
+   * @param turn let what was there travel to where it stands now
+   */
+  show(floor: Floor | null, fit: boolean, turn = false): void {
+    cancelAnimationFrame(this.turning);
+    const from = this.floor;
+    const changed = !floor || !this.plan || moved(this.plan, floor);
+    this.plan = floor;
+    if (changed) {
+      this.details.clear();
+      this.loading.clear();
+    }
     this.hovered.clear();
     this.trace = null;
-    this.left = null;
     this.readout.hidden = true;
-    if (namespaces.length === 0) {
+    if (!floor) {
       this.floor = null;
       replace(this.labels);
       this.draw();
       return;
     }
-    const trunks = new Set(overview.links.filter(l => l.from !== 'internet').map(l => `${l.to} ${l.state}`)).size;
-    const room = this.host.clientWidth ? this.host : this.host.parentElement;
-    if (room?.clientWidth && room.clientHeight) this.aspect = room.clientWidth / room.clientHeight;
-    this.floor = layout(overview, namespaces, this.aspect, trunks, workloads);
-    this.routes = this.route(overview, this.floor);
+    if (turn && changed && from && this.host.clientWidth && !reducedMotion()) {
+      this.travel(from, floor, fit);
+      return;
+    }
+    this.floor = floor;
     this.buildLabels();
     this.resize();
     if (fit) this.fit();
     else this.apply();
+  }
+
+  private travel(from: Floor, to: Floor, fit: boolean): void {
+    const start = performance.now();
+    const center = this.center;
+    const scale = this.scale;
+    const target = fit ? this.framing(to) : null;
+    const step = (now: number) => {
+      const t = ease(Math.min(1, (now - start) / TURN));
+      this.floor = t < 1 ? between(from, to, t) : to;
+      if (target) {
+        this.center = [center[0] + (target.center[0] - center[0]) * t, center[1] + (target.center[1] - center[1]) * t];
+        this.scale = scale + (target.scale - scale) * t;
+      }
+      this.buildLabels();
+      this.apply();
+      // Painted now: a paint asked for later would be withdrawn by the next step before it happened.
+      cancelAnimationFrame(this.frame);
+      this.paintNow();
+      if (t < 1) this.turning = requestAnimationFrame(step);
+    };
+    this.turning = requestAnimationFrame(step);
   }
 
   /** Dims the rooms that are not in the set; null shows all of them equally. */
@@ -176,76 +209,57 @@ export class MapView {
     if (id && reveal) this.reveal(id);
   }
 
-  private there(id: string): boolean {
-    return !this.left || this.left(id);
-  }
-
-  /**
-   * Draws the connections of one item over the plan. Everything else is quietened, or with `only`,
-   * not drawn at all.
-   */
-  showTrace(trace: Trace | null, only = false): void {
-    this.trace = trace && this.boxOf(trace.id) ? trace : null;
-    this.left = only && this.trace ? around(this.trace) : null;
+  /** Says what an item connects to; with `dim`, the rest of the picture stands back. */
+  showTrace(trace: Trace | null, dim = true): void {
+    this.trace = trace;
+    this.dimming = dim && !!trace && !!this.boxOf(trace.id);
     this.markLabels();
-    this.readout.hidden = !this.trace;
-    if (this.trace) {
-      const hidden = [...this.trace.peers.keys()].filter(id => !this.boxOf(id)).length;
-      this.readout.textContent = describe(this.trace, hidden);
-    }
+    // A selection's own picture is named above it, and the panel says the rest.
+    this.readout.hidden = !trace || !dim;
+    if (trace) this.readout.textContent = describe(trace, 0);
     this.draw();
   }
 
-  /** Where an item stands on the floor; a workload too many to draw stands for its room. */
+  /** Where an item stands on the floor; a workload that is not drawn stands for its room. */
   private boxOf(id: string): Box | null {
-    const floor = this.floor;
-    if (!floor) return null;
-    if (id === 'internet') return floor.internet;
-    if (id.startsWith('gw:')) return floor.gateways.find(g => g.gateway.id === id) ?? null;
-    if (id.startsWith('ns:')) return floor.rooms.find(r => r.namespace.name === id.slice(3)) ?? null;
-    const room = floor.rooms.find(r => r.namespace.name === id.slice(2).split('/')[0]);
-    return room?.tiles.find(t => t.workload.id === id) ?? room ?? null;
+    if (!this.floor) return null;
+    const all = places(this.floor);
+    return all.get(id) ?? (/^[wp]:/.test(id) ? all.get(`ns:${id.slice(2).split('/')[0]}`) ?? null : null);
   }
 
-  /** The item under a point of the floor: a workload before its room. */
+  /** The item under a point of the floor: what is in a room before the room. */
   private nodeAt([x, y]: Point): string | null {
     const floor = this.floor;
     if (!floor) return null;
     const inside = (b: Box) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
-    // What is not drawn is empty floor.
-    const room = floor.rooms.find(r => inside(r) && this.there(`ns:${r.namespace.name}`));
-    if (room) return room.tiles.find(t => inside(t) && this.there(t.workload.id))?.workload.id ?? `ns:${room.namespace.name}`;
-    return floor.gateways.find(g => inside(g) && this.there(g.gateway.id))?.gateway.id
-      ?? (inside(floor.internet) && this.there('internet') ? 'internet' : null);
+    const peer = floor.peers.find(inside);
+    if (peer) return peer.id;
+    const room = floor.rooms.find(inside);
+    if (room) {
+      return room.services.find(inside)?.id ?? room.tiles.find(inside)?.workload.id ?? `ns:${room.namespace.name}`;
+    }
+    return floor.nodes.find(n => n.node && inside(n))?.id ?? (inside(floor.outside) ? 'internet' : null);
   }
 
   private markLabels(): void {
-    const trace = this.trace;
-    // Rooms that hold the traced item or one of its peers stay readable.
-    const involved = new Set<string>();
-    if (trace) {
-      for (const id of [trace.id, ...trace.peers.keys()]) {
-        if (id.startsWith('ns:')) involved.add(id.slice(3));
-        else if (id.startsWith('w:')) involved.add(id.slice(2).split('/')[0]!);
-      }
-    }
+    const trace = this.dimming ? this.trace : null;
+    const onWay = this.trace ? onWays(this.trace) : new Set<string>();
     for (const label of this.labels.querySelectorAll<HTMLElement>('.label')) {
       const namespace = label.dataset.ns;
       const id = label.dataset.id!;
-      const peer = trace?.peers.get(id);
-      const traced = id === trace?.id;
-      const roomHead = id.startsWith('ns:');
-      const quiet = !!trace && !traced && !peer && !(roomHead && involved.has(namespace!))
-        && !(namespace && (trace.id === `ns:${namespace}` || trace.peers.has(`ns:${namespace}`)));
-      label.hidden = !this.there(id);
-      // Narrowed, whatever is still drawn belongs to the selection.
-      label.classList.toggle('dim', !this.left && (quiet || (!trace && !!namespace && !!this.matches && !this.matches.has(namespace))));
+      const peer = this.trace?.peers.get(id);
+      const traced = id === this.trace?.id;
+      const related = traced || !!peer || onWay.has(id) || (!!namespace && !!trace
+        && [trace.id, ...trace.peers.keys()].some(other => other === `ns:${namespace}` || other.startsWith(`w:${namespace}/`)));
+      label.classList.toggle('dim', (!!trace && !related)
+        || (!trace && !!namespace && !!this.matches && !this.matches.has(namespace)));
       label.classList.toggle('was', id === this.was);
-      label.classList.toggle('traced', traced);
+      label.classList.toggle('traced', traced && this.dimming);
       label.classList.toggle('selected', id === this.selected);
       label.classList.toggle('found', this.found.has(id));
       label.querySelector(':scope > .tag')?.remove();
-      if (peer) label.append(h('span', { class: 'tag' }, tagText(peer)));
+      // Only while pointing at something: a selection's picture says it by where things stand.
+      if (trace && peer && !onWay.has(id) && id !== 'internet') label.append(h('span', { class: 'tag' }, tagText(peer)));
     }
     for (const pod of this.labels.querySelectorAll<HTMLElement>('[data-pod]')) {
       pod.classList.toggle('selected', pod.dataset.pod === this.selected);
@@ -266,125 +280,44 @@ export class MapView {
     }
   }
 
-  fit(): void {
+  /** Where the camera has to be to hold a plan whole. */
+  private framing(floor: Floor): { center: Point; scale: number } {
     const width = this.host.clientWidth;
     const tall = this.host.clientHeight;
-    if (!this.floor || width === 0 || tall === 0) {
+    const { x, y, w, h: height } = floor.bounds;
+    // The legend lies over the bottom edge, what names the selection and the options over the top one.
+    const below = 52;
+    // The view options lie over the top right corner, folded away on a narrow screen.
+    const above = width > 600 ? 108 : 52;
+    const scale = Math.min(1.1, (width - 32) / w, (tall - above - below) / height);
+    return { scale, center: [x + w / 2, y + height / 2 + (below - above) / 2 / scale] };
+  }
+
+  fit(): void {
+    if (!this.floor || !this.host.clientWidth || !this.host.clientHeight) {
       this.unfitted = true;
       return;
     }
     this.unfitted = false;
-    const { x, y, w, h: height } = this.floor.bounds;
-    // The legend lies over the bottom edge, what names the selection and the options over the top one.
-    const below = 52;
-    const above = 44;
-    this.scale = Math.min(1, (width - 32) / w, (tall - above - below) / height);
-    this.center = [x + w / 2, y + height / 2 + (below - above) / 2 / this.scale];
+    ({ center: this.center, scale: this.scale } = this.framing(this.plan!));
     this.apply();
-  }
-
-  // ---- routing --------------------------------------------------------------------------
-
-  private doorIn(room: RoomBox): Point { return [room.x + room.w - 58, room.y]; }
-  private doorOut(room: RoomBox): Point { return [room.x + 58, room.y + room.h]; }
-
-  /**
-   * Connections run in corridors, in through the top wall and out through the bottom one. Those with
-   * the same destination and verdict share one line.
-   */
-  private route(overview: Overview, floor: Floor): Route[] {
-    const rooms = new Map(floor.rooms.map(r => [`ns:${r.namespace.name}`, r]));
-    const gates = new Map(floor.gateways.map(g => [g.gateway.id, g]));
-    const trunks = new Map<string, number>();
-    const corridors = new Map<number, Map<string, number>>();
-    const trunkX = (key: string) => {
-      if (!trunks.has(key)) trunks.set(key, trunks.size);
-      return floor.trunk - trunks.get(key)! * LANE;
-    };
-    const corridorY = (base: number, key: string) => {
-      const used = corridors.get(base) ?? new Map<string, number>();
-      corridors.set(base, used);
-      if (!used.has(key)) used.set(key, used.size);
-      const n = used.get(key)! % 7;
-      return base + (n % 2 ? (n + 1) / 2 : -n / 2) * LANE;
-    };
-    const routes: Route[] = [];
-    for (const link of overview.links) {
-      let points: Point[] | null = null;
-      const key = `${link.to} ${link.state}`;
-      const fromRoom = rooms.get(link.from);
-      const toRoom = rooms.get(link.to);
-      const fromGate = gates.get(link.from);
-      const toGate = gates.get(link.to);
-      if (link.from === 'internet' && toGate) {
-        const y = toGate.y + toGate.h / 2;
-        points = [[floor.internet.x + floor.internet.w, y], [toGate.x, y]];
-      } else if (fromGate && toRoom) {
-        const y = fromGate.y + fromGate.h / 2;
-        const [dx, dy] = this.doorIn(toRoom);
-        const trunk = trunkX(key);
-        const corridor = corridorY(toRoom.above, key);
-        points = [[fromGate.x + fromGate.w, y], [trunk, y], [trunk, corridor], [dx, corridor], [dx, dy]];
-      } else if (fromRoom && link.to === 'internet') {
-        const [dx, dy] = this.doorOut(fromRoom);
-        const corridor = corridorY(fromRoom.below, key);
-        const trunk = trunkX(key);
-        const exit = floor.internet.x + floor.internet.w / 2 + (link.state === 'ALLOWED' ? -LANE : LANE);
-        const lane = floor.exitLane + (link.state === 'ALLOWED' ? LANE : -LANE);
-        points = [[dx, dy], [dx, corridor], [trunk, corridor], [trunk, lane], [exit, lane],
-          [exit, floor.internet.y + floor.internet.h]];
-      } else if (fromRoom && toRoom) {
-        const [sx, sy] = this.doorOut(fromRoom);
-        const [tx, ty] = this.doorIn(toRoom);
-        const above = corridorY(toRoom.above, key);
-        // The corridor below one row is the corridor above the next.
-        if (fromRoom.below === toRoom.above) {
-          points = [[sx, sy], [sx, above], [tx, above], [tx, ty]];
-        } else {
-          const below = corridorY(fromRoom.below, key);
-          const trunk = trunkX(key);
-          points = [[sx, sy], [sx, below], [trunk, below], [trunk, above], [tx, above], [tx, ty]];
-        }
-      }
-      if (points) routes.push({ link, points });
-    }
-    return routes;
-  }
-
-  /** Connections between the workloads of one room, running in the gaps between them. */
-  private inner(room: RoomBox, detail: NamespaceDetail): Route[] {
-    const tiles = new Map(room.tiles.map(t => [t.workload.id, t]));
-    let index = 0;
-    return detail.links.flatMap(link => {
-      const from = tiles.get(link.from);
-      const to = tiles.get(link.to);
-      if (!from || !to) return [];
-      const shift = ((index++ % 7) - 3) * 4;
-      const sx = from.x + from.w / 2 + 40 + shift;
-      const tx = to.x + to.w / 2 - 40 + shift;
-      const below = from.y + from.h + TILE_GAP / 2 + shift / 2;
-      const above = to.y - TILE_GAP / 2 + shift / 2;
-      const gutter = to.x - TILE_GAP / 2 + shift;
-      const points: Point[] = Math.abs(below - above) < 20
-        ? [[sx, from.y + from.h], [sx, below], [tx, below], [tx, to.y]]
-        : [[sx, from.y + from.h], [sx, below], [gutter, below], [gutter, above], [tx, above], [tx, to.y]];
-      return [{ link, points }];
-    });
   }
 
   // ---- drawing --------------------------------------------------------------------------
 
   private draw(): void {
     cancelAnimationFrame(this.frame);
-    this.frame = requestAnimationFrame(() => {
-      const batch = new Batch();
-      this.flows = [];
-      if (this.floor) this.paint(batch, this.floor);
-      this.mesh.geometry.dispose();
-      this.mesh.geometry = batch.build();
-      this.paintMarks(performance.now() / 1000);
-      this.renderer.render(this.scene, this.camera);
-    });
+    this.frame = requestAnimationFrame(() => this.paintNow());
+  }
+
+  private paintNow(): void {
+    const batch = new Batch();
+    this.flows = [];
+    if (this.floor) this.paint(batch, this.floor);
+    this.mesh.geometry.dispose();
+    this.mesh.geometry = batch.build();
+    this.paintMarks(performance.now() / 1000);
+    this.renderer.render(this.scene, this.camera);
   }
 
   /** Arrow-shaped marks along each line, pointing and moving towards the receiver. */
@@ -410,167 +343,108 @@ export class MapView {
   private paint(batch: Batch, floor: Floor): void {
     const c = this.colors;
     const px = 1 / this.scale;
-
-    const { internet } = floor;
-    if (this.there('internet')) batch.rect(internet.x, internet.y, internet.w, internet.h, c.outside, 0);
-    for (const g of floor.gateways) {
-      if (!this.there(g.gateway.id)) continue;
-      batch.rect(g.x, g.y, g.w, g.h, c.gate, 0);
-      this.outline(batch, g, Math.max(2, 1.5 * px), c.wall, 1);
+    const { outside } = floor;
+    batch.rect(outside.x, outside.y, outside.w, outside.h, c.outside, 0);
+    for (const n of floor.nodes) {
+      if (n.node) this.node(batch, n, n.node, px);
+      else this.outline(batch, n, Math.max(1.5, px), c.wallSoft, 2, [10, 7]);
     }
+    for (const group of floor.groups) {
+      batch.rect(group.x, group.y, group.w, group.h, c.room, 0);
+      this.outline(batch, group, Math.max(1.5, px), c.wallSoft, 1);
+    }
+    for (const peer of floor.peers) batch.rect(peer.x, peer.y, peer.w, peer.h, c.tile, 2);
 
-    const incoming = new Set(this.routes.map(r => r.link.to));
-    const outgoing = new Set(this.routes.map(r => r.link.from));
     for (const room of floor.rooms) {
-      const id = `ns:${room.namespace.name}`;
-      if (!this.there(id)) continue;
       batch.rect(room.x, room.y, room.w, room.h, c.room, 0);
       if (room.namespace.incomplete) this.hatch(batch, room, c.hatch, Math.max(1, px), 0.5);
-      this.walls(batch, room, incoming.has(id), outgoing.has(id), px);
-      for (const tile of room.tiles) {
-        if (!this.there(tile.workload.id)) continue;
-        batch.rect(tile.x, tile.y, tile.w, tile.h, c.tile, 2);
-      }
+      this.walls(batch, room, floor.lines, px);
+      for (const service of room.services) this.node(batch, service, service.node, px);
+      for (const tile of room.tiles) batch.rect(tile.x, tile.y, tile.w, tile.h, c.tile, 2);
     }
 
-    if (this.trace) {
-      this.paintTrace(batch, this.trace, px);
-      return;
-    }
-    const routes = this.drawn();
-    for (const route of routes) {
-      const emphasised = this.hovered.has(keyOf(route.link));
-      const fade = emphasised ? 0 : this.hovered.size > 0 ? 0.8 : routes.length > QUIET_ABOVE ? 0.55 : 0;
-      this.stroke(batch, route, px, emphasised ? 1.8 : 1, fade);
-      if (emphasised || this.hovered.size === 0) {
-        const color = this.color(route.link.state);
-        this.flows.push({ points: route.points, color: fade ? faded(this.colors, color, fade) : color });
-      }
+    const chosen = this.selected ? this.boxOf(workloadOf(this.selected)) : null;
+    if (chosen && this.selected !== 'internet') this.outline(batch, chosen, Math.max(3, 2 * px), c.wall, 6);
+
+    const onWay = this.dimming && this.trace ? onWays(this.trace) : null;
+    for (const line of floor.lines) {
+      const emphasised = this.hovered.has(line);
+      const away = this.hovered.size ? !emphasised : !!onWay && !touches(line.links, this.trace!, onWay);
+      const full = line.closed ? c.wallSoft : this.color(line.links[0]?.state ?? 'ALLOWED');
+      const color = away ? faded(c, full, 0.75) : full;
+      this.stroke(batch, line, px, color, emphasised ? 1.8 : onWay && !away ? 1.5 : 1, away ? 3 : emphasised ? 5 : 4);
+      // Nothing moves where nothing gets in.
+      if (!line.closed && !away) this.flows.push({ points: line.points, color });
     }
   }
 
-  /** The hop from the internet to the gateways that lead to the traced item. */
-  private paintWaysIn(batch: Batch, trace: Trace, px: number): void {
-    const width = Math.max(3, 2.2 * px);
-    for (const gateway of waysIn(trace)) {
-      const to = this.boxOf(gateway);
-      if (!to) continue;
-      const points = connector(this.floor!.internet, to);
-      const link: Link = { from: 'internet', to: gateway, state: 'ALLOWED', ports: '' };
-      this.curves.push({ link, points });
-      const emphasised = this.hovered.has(keyOf(link));
-      const color = this.hovered.size && !emphasised ? faded(this.colors, this.color('ALLOWED'), 0.7) : this.color('ALLOWED');
-      batch.flow(points, emphasised ? width * 1.8 : width, color, 7);
-      this.arrow(batch, points[points.length - 3]!, points[points.length - 1]!, px, color, 8);
-      if (emphasised || !this.hovered.size) this.flows.push({ points, color });
-    }
-  }
-
-  private paintTrace(batch: Batch, trace: Trace, px: number): void {
-    const own = this.boxOf(trace.id)!;
-    this.curves = [];
-    const width = Math.max(3, 2.2 * px);
-    this.outline(batch, own, Math.max(4, 3 * px), this.colors.wall, 6);
-    // Without it the internet would stand there with nothing to say why.
-    if (this.left) this.paintWaysIn(batch, trace, px);
-    for (const [id, peer] of trace.peers) {
-      const other = this.boxOf(id);
-      if (!other || other === own) continue;
-      for (const [state, from, to, ends] of [[peer.in, other, own, [id, trace.id]], [peer.out, own, other, [trace.id, id]]] as const) {
-        if (!state) continue;
-        const straight = connector(from, to);
-        const points = peer.in && peer.out ? beside(straight, Math.max(6, 5 * px)) : straight;
-        const link = { from: ends[0], to: ends[1], state, ports: '' };
-        this.curves.push({ link, points });
-        const emphasised = this.hovered.has(keyOf(link));
-        const color = this.hovered.size && !emphasised ? faded(this.colors, this.color(state), 0.7) : this.color(state);
-        const thick = emphasised ? width * 1.8 : width;
-        batch.flow(points, thick, color, emphasised ? 8 : 7, this.dash(state, thick, px));
-        this.arrow(batch, points[points.length - 3]!, points[points.length - 1]!, px, color, 8);
-        if (emphasised || !this.hovered.size) this.flows.push({ points, color });
-      }
-    }
+  /** A box on a way in; dashed where it is only known of or cannot be seen into. */
+  private node(batch: Batch, box: Box, node: Gateway | null, px: number): void {
+    const c = this.colors;
+    batch.rect(box.x, box.y, box.w, box.h, c.gate, 1);
+    this.outline(batch, box, Math.max(2, 1.5 * px), !node || isClosed(node) ? c.wallSoft : c.wall, 2,
+      unsure(node) ? [Math.max(10, 7 * px), Math.max(7, 5 * px)] : undefined);
   }
 
   private color(state: State): string {
-    return stateColor(this.colors, state);
+    return stateColor(this.colors as Palette, state);
   }
 
-  /** The connections on the floor at this zoom. */
-  private drawn(): Route[] {
-    return this.scale >= INNER ? [...this.routes, ...this.innerRoutes] : this.routes;
-  }
-
-  private dash(state: State, width: number, px: number): [number, number] | undefined {
-    return state === 'LIMITED' ? [Math.max(12, 9 * px), Math.max(7, 5 * px)]
-      : state === 'UNKNOWN' ? [width, width * 1.8] : undefined;
+  private stroke(batch: Batch, line: Line, px: number, color: string, weight: number, z: number): void {
+    const state = line.links[0]?.state ?? 'ALLOWED';
+    const width = Math.max(2.5, 1.7 * px) * weight * (line.closed ? 0.6 : 1);
+    const dash: [number, number] | undefined = line.closed ? undefined
+      : state === 'LIMITED' ? [Math.max(12, 9 * px), Math.max(7, 5 * px)]
+        : state === 'UNKNOWN' ? [width, width * 1.8] : undefined;
+    batch.path(line.points, width, color, z, dash);
+    if (line.arrow) this.arrow(batch, line.points[line.points.length - 2]!, line.points[line.points.length - 1]!, px, color, z);
   }
 
   private arrow(batch: Batch, before: Point, tip: Point, px: number, color: string, z: number): void {
     const length = Math.hypot(tip[0] - before[0], tip[1] - before[1]) || 1;
     const ux = (tip[0] - before[0]) / length;
     const uy = (tip[1] - before[1]) / length;
-    const size = Math.max(11, 8 * px);
+    const size = Math.max(9, 7 * px);
     const base: Point = [tip[0] - ux * size, tip[1] - uy * size];
     batch.triangle(tip, [base[0] - uy * size * 0.6, base[1] + ux * size * 0.6],
       [base[0] + uy * size * 0.6, base[1] - ux * size * 0.6], color, z);
   }
 
-  private stroke(batch: Batch, route: Route, px: number, weight: number, fade: number): void {
-    const state = route.link.state;
-    const color = fade ? faded(this.colors, this.color(state), fade) : this.color(state);
-    const width = Math.max(2.5, 1.7 * px) * weight;
-    const z = weight > 1 ? 5 : 4;
-    batch.path(route.points, width, color, z, this.dash(state, width, px));
-    this.arrow(batch, route.points[route.points.length - 2]!, route.points[route.points.length - 1]!, px, color, z);
-  }
-
-  private outline(batch: Batch, box: Box, width: number, color: string, z: number): void {
+  private outline(batch: Batch, box: Box, width: number, color: string, z: number, dash?: [number, number]): void {
     const { x, y, w, h: height } = box;
-    batch.path([[x, y], [x + w, y], [x + w, y + height], [x, y + height], [x, y]], width, color, z);
+    batch.path([[x, y], [x + w, y], [x + w, y + height], [x, y + height], [x, y]], width, color, z, dash);
   }
 
   /** Heavy walls where incoming traffic is restricted, thin dashed ones where nothing is. */
-  private walls(batch: Batch, room: RoomBox, doorIn: boolean, doorOut: boolean, px: number): void {
+  private walls(batch: Batch, room: RoomBox, lines: Line[], px: number): void {
     const { ingress, egress } = room.namespace;
     const open = ingress === 'NONE' && egress === 'NONE';
     // Minimum widths on screen, capped so that walls never swallow a small room.
-    const width = ingress === 'ALL' ? Math.min(28, Math.max(10, 4 * px))
-      : open ? Math.min(10, Math.max(2, 1.2 * px)) : Math.min(14, Math.max(5, 2.5 * px));
+    const width = ingress === 'ALL' ? Math.min(14, Math.max(8, 4 * px))
+      : open ? Math.min(6, Math.max(1.5, 1.2 * px)) : Math.min(9, Math.max(4, 2.5 * px));
     const name = room.namespace.name;
-    const dim = this.trace
-      ? ![this.trace.id, ...this.trace.peers.keys()].some(id => id === `ns:${name}` || id.startsWith(`w:${name}/`))
-      : !!this.matches && !this.matches.has(name);
+    const dim = !this.dimming && !!this.matches && !this.matches.has(name);
     const color = dim ? this.colors.hatch : open ? this.colors.wallSoft : this.colors.wall;
     const dash: [number, number] | undefined = open ? [Math.max(10, 7 * px), Math.max(8, 6 * px)] : undefined;
     const { x, y, w, h: height } = room;
-    const right = x + w;
-    const bottom = y + height;
-    const [inX] = this.doorIn(room);
-    const [outX] = this.doorOut(room);
-
-    const top: Point[][] = doorIn
-      ? [[[x, y], [inX - DOOR / 2, y]], [[inX + DOOR / 2, y], [right, y]]]
-      : [[[x, y], [right, y]]];
-    const low: Point[][] = doorOut
-      ? [[[x, bottom], [outX - DOOR / 2, bottom]], [[outX + DOOR / 2, bottom], [right, bottom]]]
-      : [[[x, bottom], [right, bottom]]];
-    for (const side of [...top, ...low, [[x, y], [x, bottom]] as Point[], [[right, y], [right, bottom]] as Point[]]) {
-      batch.path(side, width, color, 1, dash);
+    // Where a line starts or ends on a wall there is a door in it.
+    const ends = lines.filter(l => !l.closed).flatMap(l => [l.points[0]!, l.points[l.points.length - 1]!]);
+    const sides: [Point, Point][] = [[[x, y], [x + w, y]], [[x, y + height], [x + w, y + height]],
+      [[x, y], [x, y + height]], [[x + w, y], [x + w, y + height]]];
+    for (const [a, b] of sides) {
+      const flat = a[1] === b[1];
+      const along = flat ? 0 : 1;
+      const across = flat ? 1 : 0;
+      const gaps = ends.filter(p => Math.abs(p[across] - a[across]) < 1 && p[along] > a[along] && p[along] < b[along])
+        .map(p => p[along]).sort((m, n) => m - n);
+      const at = (v: number): Point => (flat ? [v, a[1]] : [a[0], v]);
+      let from = a[along];
+      for (const gap of gaps) {
+        if (gap - DOOR > from) batch.path([at(from), at(gap - DOOR)], width, color, 1, dash);
+        from = Math.max(from, gap + DOOR);
+      }
+      if (b[along] > from) batch.path([at(from), at(b[along])], width, color, 1, dash);
     }
-    // The door leaf and its swing, as on a floor plan.
-    if (doorIn && !open) this.door(batch, [inX - DOOR / 2, y], 1, px, color);
-    if (doorOut && !open) this.door(batch, [outX - DOOR / 2, bottom], -1, px, color);
-  }
-
-  private door(batch: Batch, hinge: Point, direction: 1 | -1, px: number, color: string): void {
-    const width = Math.max(1.5, px);
-    const swing: Point[] = Array.from({ length: 9 }, (_, i) => {
-      const angle = (i / 8) * (Math.PI / 2);
-      return [hinge[0] + Math.cos(angle) * DOOR, hinge[1] + Math.sin(angle) * DOOR * direction];
-    });
-    batch.path([hinge, [hinge[0], hinge[1] + DOOR * direction]], width * 1.6, color, 3);
-    batch.path(swing, width, this.colors.wallSoft, 3);
   }
 
   private hatch(batch: Batch, box: Box, color: string, width: number, z: number): void {
@@ -599,46 +473,60 @@ export class MapView {
       // A pod listed inside a workload is chosen on its own.
       this.handlers.select((event.target as Element).closest<HTMLElement>('[data-pod]')?.dataset.pod ?? id);
     };
-    const internet = this.place(h('button', { type: 'button', class: 'label internet', 'data-id': 'internet', onclick: open('internet') },
-      icon(Cloud), h('span', { class: 'title' }, 'Internet')), floor.internet);
-    const gateways = floor.gateways.map(g => {
-      // A published service is named "namespace/service"; the service name leads.
-      const [namespace, service] = g.gateway.id.startsWith('gw:svc:') ? g.gateway.name.split('/') : [];
-      const under = g.gateway.hosts.length
-        ? g.gateway.hosts[0] + (g.gateway.hosts.length > 1 ? ` +${g.gateway.hosts.length - 1}` : '')
-        : namespace ? `in ${namespace}` : g.gateway.kind;
-      return this.place(
-        h('button', { type: 'button', class: 'label gateway', 'data-id': g.gateway.id,
-          title: [g.gateway.name, ...g.gateway.hosts].join('\n'), onclick: open(g.gateway.id) },
-          h('span', { class: 'title' }, icon(DoorOpen), service ?? g.gateway.name),
-          h('span', { class: 'sub' }, under)), g);
+    const outside = this.place(
+      h('button', { type: 'button', class: 'label internet', 'data-id': 'internet', onclick: open('internet') },
+        h('span', { class: 'title' }, icon(Cloud), 'Outside')), floor.outside);
+    const heads = floor.groups.map(group => this.place(h('div', { class: 'column-head' }, group.word),
+      { x: group.x, y: group.y, w: group.w, h: 30 }));
+    const nodes = floor.nodes.map(n => {
+      const content = [h('span', { class: 'title' }, n.node ? icon(LEVEL_ICON[n.node.level]) : null, n.title),
+        h('span', { class: 'sub' }, n.sub), chips(n.node)];
+      if (!n.node) return this.place(h('div', { class: 'label gateway closed heading', 'data-id': n.id }, content), n);
+      return this.place(h('button', { type: 'button', class: isClosed(n.node) ? 'label gateway closed' : 'label gateway',
+        'data-id': n.id, title: explained(n.node), onclick: open(n.id) }, content), n);
     });
+    const peers = floor.peers.map(peer => this.place(
+      h('button', { type: 'button', class: 'label peer', 'data-id': peer.id, 'data-ns': peer.namespace, title: peer.name, onclick: open(peer.id) },
+        h('span', { class: 'title' }, peer.name, mark(peer.state, STATE_LABEL[peer.state])),
+        peer.sub ? h('span', { class: 'sub' }, peer.sub) : null), peer));
 
     const rooms = floor.rooms.flatMap(room => {
       const n = room.namespace;
-      const way = (label: string, state: State | null, absent: string) => h('span', { class: 'way' },
-        label, state ? mark(state, `${label}: ${STATE_LABEL[state]}`) : null,
-        h('span', { class: state ? `state-${state.toLowerCase()}` : 'muted' }, state ? STATE_LABEL[state] : absent));
+      // A room on its own, as a selection shows it, has space for more than the plan of all of them.
+      const large = room.w >= 280;
+      const way = (label: string, state: State | null, absent: string, word = state && STATE_LABEL[state]) =>
+        h('span', { class: 'way' }, label, state ? mark(state, `${label}: ${word}`) : null,
+          state ? null : h('span', { class: 'muted' }, absent));
       const header = this.place(
-        h('button', { type: 'button', class: 'label room-head', 'data-id': `ns:${n.name}`, 'data-ns': n.name, onclick: open(`ns:${n.name}`) },
+        h('button', { type: 'button', class: 'label room-head', 'data-id': `ns:${n.name}`, 'data-ns': n.name, title: n.name, onclick: open(`ns:${n.name}`) },
           h('span', { class: 'title' }, n.name),
-          h('span', { class: 'sub' }, `${n.workloads.length} ${n.workloads.length === 1 ? 'workload' : 'workloads'}, ${n.pods} ${n.pods === 1 ? 'pod' : 'pods'}`,
-            room.hidden > 0 ? `, ${room.hidden} not drawn` : ''),
+          large ? h('span', { class: 'sub' }, `${n.workloads.length} ${n.workloads.length === 1 ? 'workload' : 'workloads'}, ${n.pods} ${n.pods === 1 ? 'pod' : 'pods'}`,
+            room.hidden > 0 ? `, ${room.hidden} not drawn` : '') : null,
           h('span', { class: 'ways' },
-            way('From internet', n.internetIn, 'Not exposed'),
-            way('To internet', n.workloads.length ? n.internetOut : null, 'No pods'))),
-        { x: room.x, y: room.y, w: room.w, h: HEAD });
+            way('From outside', n.internetIn, 'no way', n.internetIn === 'UNKNOWN' ? 'Cannot tell' : undefined),
+            way('To outside', n.workloads.length ? n.internetOut : null, 'no pods')),
+          room.note ? h('span', { class: 'sub note' }, room.note) : null),
+        { x: room.x, y: room.y, w: room.w, h: large ? 92 : room.note ? 94 : 76 });
+      const services = room.services.map(service => this.place(
+        h('button', { type: 'button', class: service.node && !isClosed(service.node) ? 'label service' : 'label service closed',
+          'data-id': service.id, 'data-ns': n.name, title: service.node ? explained(service.node) : service.name, onclick: open(service.id) },
+          h('span', { class: 'title' }, kindIcon('Service', false), service.name), chips(service.node)), service));
       const tiles = room.tiles.map(tile => this.tileLabel(tile, n.name, open(tile.workload.id)));
-      return [header, ...tiles];
+      return [header, ...services, ...tiles];
     });
 
-    replace(this.labels, internet, gateways, rooms);
+    replace(this.labels, outside, heads, nodes, rooms, peers);
+    for (const room of floor.rooms) {
+      const detail = this.details.get(room.namespace.name);
+      if (detail) this.fillTiles(room, detail);
+    }
     this.markLabels();
   }
 
   private tileLabel(tile: TileBox, namespace: string, open: (event: Event) => void): HTMLElement {
     return this.place(
-      h('button', { type: 'button', class: 'label tile', 'data-id': tile.workload.id, 'data-ns': namespace, title: `${tile.workload.kind} ${tile.workload.name}`, onclick: open },
+      h('button', { type: 'button', class: tile.h < 80 ? 'label tile small' : 'label tile', 'data-id': tile.workload.id, 'data-ns': namespace,
+        title: `${tile.workload.kind} ${tile.workload.name}`, onclick: open },
         h('span', { class: 'title' }, kindIcon(tile.workload.kind, false), tile.workload.name),
         h('span', { class: 'sub kind' }, tile.workload.kind)), tile);
   }
@@ -647,7 +535,7 @@ export class MapView {
     for (const tile of room.tiles) {
       const workload: Workload | undefined = detail.workloads.find(w => w.id === tile.workload.id);
       const element = this.labels.querySelector<HTMLElement>(`.tile[data-id="${CSS.escape(tile.workload.id)}"]`);
-      if (!workload || !element) continue;
+      if (!workload || !element || tile.h < 80 || element.querySelector('.near')) continue;
       const services = detail.services.filter(s => s.workloads.includes(workload.id));
       element.append(h('span', { class: 'near' },
         services.slice(0, 2).map(s => h('span', { class: 'line' }, `svc ${s.name}: ${s.ports[0] ?? 'no ports'}`)),
@@ -660,23 +548,21 @@ export class MapView {
 
   /** When zoomed in, loads services and pods for the rooms on screen. */
   private loadVisible(): void {
-    if (!this.floor || this.scale < NEAR) return;
+    if (!this.floor || this.floor !== this.plan || this.scale < NEAR * 0.7) return;
     const halfW = this.host.clientWidth / this.scale / 2;
     const halfH = this.host.clientHeight / this.scale / 2;
     for (const room of this.floor.rooms) {
       const name = room.namespace.name;
       const visible = room.x < this.center[0] + halfW && room.x + room.w > this.center[0] - halfW
         && room.y < this.center[1] + halfH && room.y + room.h > this.center[1] - halfH;
-      if (!visible || this.details.has(name) || this.loading.has(name) || room.tiles.length === 0) continue;
+      if (!visible || this.details.has(name) || this.loading.has(name) || !room.tiles.some(t => t.h >= 80)) continue;
       this.loading.add(name);
-      const overview = this.overview;
+      const floor = this.plan;
       this.handlers.detail(name).then(detail => {
-        if (overview !== this.overview) return;
+        if (floor !== this.plan) return;
         this.details.set(name, detail);
-        this.innerRoutes.push(...this.inner(room, detail));
         this.fillTiles(room, detail);
         this.markLabels();
-        this.draw();
       }).catch(() => undefined).finally(() => this.loading.delete(name));
     }
   }
@@ -702,7 +588,7 @@ export class MapView {
     this.camera.updateProjectionMatrix();
     this.labels.style.transform = `translate(${width / 2 - x * this.scale}px, ${height / 2 - y * this.scale}px) scale(${this.scale})`;
     this.labels.style.setProperty('--inv', String(1 / this.scale));
-    this.labels.dataset.lod = this.scale >= NEAR ? 'near' : this.scale < TINY ? 'tiny' : this.scale < FAR ? 'far' : 'mid';
+    this.labels.dataset.lod = this.scale >= NEAR * 0.7 ? 'near' : this.scale < TINY ? 'tiny' : this.scale < FAR ? 'far' : 'mid';
     this.draw();
     this.loadVisible();
   }
@@ -724,31 +610,28 @@ export class MapView {
     this.apply();
   }
 
-  /** The connections drawn under the pointer: several when they share the line. */
-  private pick(point: Point): Route[] {
-    const near: { route: Route; distance: number }[] = [];
-    // Curves can be pointed at only while they belong to the selection; a hovered item's vanish with the pointer.
-    const lines = !this.trace ? this.drawn()
-      : this.selected && this.trace.id === workloadOf(this.selected) ? this.curves : [];
-    for (const route of lines) {
+  /** The lines drawn under the pointer: several when they lie on each other. */
+  private pick(point: Point): Line[] {
+    const near: { line: Line; distance: number }[] = [];
+    for (const line of this.floor?.lines ?? []) {
       let distance = Infinity;
-      for (let i = 1; i < route.points.length; i++) {
-        const [ax, ay] = route.points[i - 1]!;
-        const [bx, by] = route.points[i]!;
+      for (let i = 1; i < line.points.length; i++) {
+        const [ax, ay] = line.points[i - 1]!;
+        const [bx, by] = line.points[i]!;
         const length = (bx - ax) ** 2 + (by - ay) ** 2;
         const t = length === 0 ? 0 : Math.max(0, Math.min(1, ((point[0] - ax) * (bx - ax) + (point[1] - ay) * (by - ay)) / length));
         distance = Math.min(distance, Math.hypot(point[0] - ax - t * (bx - ax), point[1] - ay - t * (by - ay)));
       }
-      if (distance < 7 / this.scale) near.push({ route, distance });
+      if (distance < 7 / this.scale) near.push({ line, distance });
     }
     const closest = Math.min(...near.map(n => n.distance));
-    return near.filter(n => n.distance <= closest + 1 / this.scale).map(n => n.route);
+    return near.filter(n => n.distance <= closest + 1 / this.scale).map(n => n.line);
   }
 
   /** Brings out the lines under the pointer. */
-  private emphasise(keys: string[]): void {
-    if (keys.length === this.hovered.size && keys.every(k => this.hovered.has(k))) return;
-    this.hovered = new Set(keys);
+  private emphasise(lines: Line[]): void {
+    if (lines.length === this.hovered.size && lines.every(l => this.hovered.has(l))) return;
+    this.hovered = new Set(lines);
     this.draw();
   }
 
@@ -768,13 +651,14 @@ export class MapView {
       if (!previous) {
         const at = this.world(event.clientX, event.clientY);
         const node = this.nodeAt(at);
-        // A line wins over the room it crosses, but a workload, gateway or the internet wins over a line.
+        // A line wins over the room it crosses, but a workload, gateway or the outside wins over a line.
         const roomOnly = !node || node.startsWith('ns:');
-        const routes = roomOnly ? this.pick(at) : [];
-        this.handlers.hover(routes.length ? null : node);
-        this.handlers.lineHover(routes.length ? routes.map(r => r.link) : null, event.clientX, event.clientY);
-        surface.style.cursor = routes.length || node ? 'pointer' : '';
-        this.emphasise(routes.map(r => keyOf(r.link)));
+        const lines = roomOnly ? this.pick(at) : [];
+        const links = lines.flatMap(l => l.links);
+        this.handlers.hover(links.length ? null : node);
+        this.handlers.lineHover(links.length ? links : null, event.clientX, event.clientY);
+        surface.style.cursor = lines.length || node ? 'pointer' : '';
+        this.emphasise(lines);
         return;
       }
       const dx = event.clientX - previous[0];
@@ -807,8 +691,8 @@ export class MapView {
       if (this.dragged || (event.target as HTMLElement).closest('.label')) return;
       const at = this.world(event.clientX, event.clientY);
       const node = this.nodeAt(at);
-      const routes = !node || node.startsWith('ns:') ? this.pick(at) : [];
-      if (routes.length) this.handlers.explain(routes.map(r => r.link));
+      const lines = !node || node.startsWith('ns:') ? this.pick(at) : [];
+      if (lines.length) this.handlers.explain(lines.flatMap(l => l.links));
       else this.handlers.select(node);
     });
     // Keyboard users get the same highlighting as they move through the items.

@@ -104,7 +104,8 @@ public final class PolicyPreview {
                     .build().policies());
         }
         return new ClusterSnapshot(snapshot.namespaces(), snapshot.pods(), snapshot.services(), snapshot.endpoints(),
-                snapshot.routes(), snapshot.ingressClasses(), snapshot.nodes(), List.copyOf(policies),
+                snapshot.routes(), snapshot.ingressClasses(), snapshot.defaultIngressClass(), snapshot.gateways(),
+                snapshot.gatewayClasses(), snapshot.nodes(), List.copyOf(policies),
                 snapshot.coverage(), snapshot.cni(), snapshot.warnings(), snapshot.takenAt());
     }
 

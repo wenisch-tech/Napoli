@@ -22,7 +22,7 @@ const STATUS: Record<Proposal['status'], string> = {
   REPLACED: 'Replaced by a newer proposal', OUTDATED: 'Out of date: the policy changed'
 };
 
-const EXAMPLES = ['Which namespaces can reach the internet?', 'Which workloads have no restriction at all?'];
+const EXAMPLES = ['Which namespaces can reach outside?', 'Which workloads have no restriction at all?'];
 
 function button(name: string, glyph: Parameters<typeof icon>[0], action: () => void, cls = 'icon-button'): HTMLButtonElement {
   return h('button', { type: 'button', class: cls, 'aria-label': name, title: name, onclick: action }, icon(glyph));

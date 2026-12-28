@@ -10,4 +10,4 @@ PRODUCT.md
 DESIGN.md
 docs-site/.docusaurus/
 docs-site/build*/
-/.demo/
+/demo/

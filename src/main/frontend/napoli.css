@@ -273,10 +273,10 @@ details > * + * { margin-top: 10px; }
 
 /* Sizes are in map units; --inv keeps them readable on screen when zoomed out. */
 .label > * { flex-shrink: 0; }
-.label.room-head { padding: 12px 18px 0; }
-.label.room-head .title { font-size: clamp(20px, calc(14px * var(--inv)), 34px); display: block; max-width: calc(100% - 78px); }
-.label.room-head .sub { font-size: clamp(14px, calc(11px * var(--inv)), 23px); }
-.label.room-head .ways { display: flex; flex-direction: column; font-size: clamp(15px, calc(11.5px * var(--inv)), 26px); }
+.label.room-head { padding: 7px 12px 0; gap: 0; }
+.label.room-head .title { font-size: clamp(16px, calc(12px * var(--inv)), 20px); display: block; }
+.label.room-head .sub { font-size: clamp(12px, calc(10px * var(--inv)), 15px); }
+.label.room-head .ways { display: flex; flex-direction: column; font-size: clamp(13px, calc(10.5px * var(--inv)), 16px); line-height: 1.2; }
 .way { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .way .mark .icon { width: 1em; height: 1em; }
 
@@ -287,23 +287,55 @@ details > * + * { margin-top: 10px; }
 .label.tile .sub { font-size: clamp(13px, calc(10.5px * var(--inv)), 22px); }
 .label.tile .near { display: none; }
 .label.internet { align-items: center; justify-content: center; }
-.label.internet .icon { width: 44px; height: 44px; color: var(--accent); }
-.label.internet .title { font-size: clamp(20px, calc(14px * var(--inv)), 34px); }
-.label.gateway { padding: 8px 12px; justify-content: center; }
-.label.gateway .title { font-size: clamp(17px, calc(12px * var(--inv)), 28px); display: block; }
-.label.gateway .title .icon { margin-right: 6px; }
-.label.gateway .sub { font-size: clamp(14px, calc(10.5px * var(--inv)), 23px); }
+.label.internet .icon { width: 1.3em; height: 1.3em; color: var(--accent); }
+.label.internet .title { font-size: clamp(18px, calc(14px * var(--inv)), 30px); }
+.label.gateway { padding: 4px 12px; justify-content: center; gap: 0; }
+.label.gateway .title { font-size: clamp(16px, calc(12px * var(--inv)), 20px); display: block; }
+.label.gateway .title .icon { margin-right: 6px; vertical-align: -0.2em; }
+.label.gateway .sub { font-size: clamp(12.5px, calc(10px * var(--inv)), 15px); }
+.label.gateway.heading { cursor: default; pointer-events: none; }
+.label.gateway .chips .chip { font-size: clamp(10px, calc(8px * var(--inv, 1)), 13px); line-height: 1.15; }
+.label.peer { padding: 0 10px; justify-content: center; gap: 0; }
+.label.peer .title { font-size: clamp(14px, calc(11px * var(--inv)), 18px); width: 100%; justify-content: space-between; }
+.label.peer .sub { font-size: 11px; line-height: 1.1; }
+.label.room-head.selected { outline: none; }
+/* A workload's name often starts with its namespace's, so it may take a second line. */
+.label.tile .title { white-space: normal; overflow-wrap: anywhere; max-height: 3.9em; }
+.label.tile.small { padding: 0 8px; }
+.label.tile.small .title { font-size: 13px; white-space: nowrap; }
+.label.tile.small .sub { display: none; }
+.label.service { padding: 2px 10px; justify-content: center; gap: 0; }
+.label.service .title { font-size: clamp(15px, calc(11px * var(--inv)), 22px); display: block; }
+.label.service .title .kind-icon { width: 1.4em; height: 1.4em; vertical-align: -0.35em; margin-right: .35em; }
+.label.service.plain { pointer-events: none; }
+.label.closed .title, .label.closed .sub { color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 3px 4px; max-width: 100%; overflow: hidden; }
+.chip {
+  border: 1px solid var(--wall-soft); border-radius: 999px; padding: 0 .55em; white-space: nowrap; line-height: 1.35;
+  font-size: clamp(12px, calc(9.5px * var(--inv, 1)), 18px);
+}
+.label.service .chips .chip { font-size: clamp(11px, calc(8.5px * var(--inv, 1)), 15px); line-height: 1.2; }
+.chip-blocked { border-color: var(--blocked); color: var(--blocked); }
+.chip-private, .chip-unseen, .chip-unreadable { border-style: dashed; }
+.column-head {
+  position: absolute; display: flex; align-items: flex-end; color: var(--muted); font-weight: 600;
+  font-size: clamp(15px, calc(11px * var(--inv)), 24px); white-space: nowrap;
+}
 
 .map-labels[data-lod="far"] .room-head .sub,
 .map-labels[data-lod="far"] .room-head .way > span:last-child,
 .map-labels[data-lod="far"] .tile > *,
-.map-labels[data-lod="far"] .gateway .sub { display: none; }
+.map-labels[data-lod="far"] .gateway .sub,
+.map-labels[data-lod="far"] .service .chips { display: none; }
 
 .map-labels[data-lod="tiny"] .room-head { padding: 10px 16px; }
 .map-labels[data-lod="tiny"] .room-head .title { font-size: calc(9px * var(--inv)); max-width: 100%; }
 .map-labels[data-lod="tiny"] .room-head > :not(.title),
 .map-labels[data-lod="tiny"] .tile > *,
-.map-labels[data-lod="tiny"] .gateway > * { display: none; }
+.map-labels[data-lod="tiny"] .gateway > *,
+.map-labels[data-lod="tiny"] .service > *,
+.map-labels[data-lod="tiny"] .peer > *,
+.map-labels[data-lod="tiny"] .column-head { display: none; }
 
 .map-labels[data-lod="near"] .tile { padding: 8px 10px; gap: 0; }
 .map-labels[data-lod="near"] .tile .title { font-size: 15px; }
@@ -474,7 +506,6 @@ details > * + * { margin-top: 10px; }
 /* A tag straddles the top edge, so it never covers the name or the text below it. */
 .label:has(> .tag) { overflow: visible; }
 .label > .tag { top: 0; transform: translateY(-55%); }
-.label.internet > .tag { white-space: normal; text-align: center; border-radius: 6px; left: 2px; right: 2px; }
 .map-labels[data-lod="tiny"] .tag { display: none; }
 
 /* ---- layers --------------------------------------------------------------------------- */
@@ -487,13 +518,30 @@ details > * + * { margin-top: 10px; }
 }
 .label3:hover, .label3.traced { border-color: var(--wall); border-width: 2px; }
 .label3.selected { border-color: var(--accent); border-width: 3px; }
+/* Pointing adds tags that make neighbours grow; the name under the pointer has to stay on top to be clicked. */
+.label3.traced, .label3.selected { z-index: 1; }
+.label3:hover { z-index: 2; }
 .label3 .name { font-weight: 600; }
+.label3 > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.label3 .row > .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.label3 .row > svg, .label3 .row > img, .label3 .row > .mark { flex: none; }
+/* Workloads of one application share how they start, so it is the end that is kept. */
+.label3.tile3 > .name { direction: rtl; }
 .label3 .ways { display: flex; gap: 8px; font-size: 11px; color: var(--muted); }
 .label3 .way { display: inline-flex; gap: 3px; }
 .label3.sky, .label3.gate { flex-direction: row; gap: 5px; align-items: center; font-weight: 600; }
 .label3.tile3 { background: var(--tile); font-size: 11.5px; }
+.label3.peer3 { font-size: 11px; line-height: 1.15; padding: 0 5px; }
 .label3.dim { opacity: .3; }
 .label3 .tag { position: static; font-size: 11px; margin-left: 2px; }
+.label3.service { align-items: center; font-size: 11px; line-height: 1.15; padding: 0 5px; }
+.label3 .kind-icon { width: 13px; height: 13px; }
+.label3 .chip { font-size: 10px; line-height: 1.25; }
+.label3.gate, .label3.service { flex-direction: column; gap: 1px; }
+.label3 .row { display: flex; gap: 4px; align-items: center; }
+.label3.closed { color: var(--muted); border-style: dashed; }
+.label3.plain { cursor: default; pointer-events: none; }
+.label3.level { background: transparent; border: 0; color: var(--muted); font-weight: 600; cursor: default; pointer-events: none; }
 
 /* ---- namespace view ------------------------------------------------------------------- */
 
@@ -557,6 +605,13 @@ button.ns-outer:hover { background: var(--surface-2); }
 
 dialog { color: var(--text); background: var(--surface); border: 2px solid var(--wall-soft); border-radius: 2px; padding: 0; }
 dialog::backdrop { background: rgb(5 10 16 / .65); }
+.about { width: min(420px, calc(100vw - 32px)); }
+.about[open] { display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 18px; }
+.about header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.about h2 { font-size: 19px; }
+.about p { margin: 0; }
+.about ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.about a { display: inline-flex; align-items: center; gap: 8px; }
 .editor { width: min(1360px, calc(100vw - 32px)); height: calc(100dvh - 32px); max-width: none; max-height: none; }
 .editor[open] { display: flex; flex-direction: column; }
 .editor-head, .editor-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; flex: none; }
@@ -698,3 +753,22 @@ fieldset > .picker select, fieldset > .picker input { max-width: 340px; }
   .review-effect { border-right: 0; border-bottom: 1px solid var(--line); }
   .review .editor-foot { flex-wrap: wrap; }
 }
+
+/* ---- ways in -------------------------------------------------------------------------- */
+.way-list { margin-top: 18px; }
+.way-item { margin-bottom: 12px; }
+.way-chain { list-style: none; margin: 4px 0 0; padding: 0; }
+.way-chain li { display: flex; align-items: center; gap: 6px; padding: 1px 0; min-width: 0; }
+/* Each step hangs from the one before it. */
+.way-chain li:not(:first-child)::before {
+  content: ""; width: 9px; height: 9px; margin: 0 1px 6px 6px; flex: none;
+  border-left: 1px solid var(--wall-soft); border-bottom: 1px solid var(--wall-soft);
+}
+.way-chain li.closed { color: var(--muted); }
+.way-chain .kind-icon { width: 15px; height: 15px; }
+.way-chain button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.focus-view .way-chain { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.focus-view .way-chain li:not(:first-child)::before { width: 14px; height: 0; border-left: 0; margin: 0 4px 0 0; }
+.outline .item.muted { color: var(--muted); }
+.outline span.toggle { visibility: hidden; }
+.outline ul.ways ul { margin-left: 14px; }

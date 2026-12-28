@@ -26,10 +26,32 @@ public final class Views {
 
     /** @param internetIn null when nothing exposes the namespace to the outside */
     public record NamespaceSummary(String name, List<WorkloadName> workloads, int pods, Walls ingress, Walls egress,
-                                   State internetOut, State internetIn, boolean system, boolean incomplete) {
+                                   State internetOut, State internetIn, boolean system, boolean incomplete,
+                                   List<ServiceName> services) {
     }
 
-    public record Gateway(String id, String kind, String name, List<String> hosts, List<String> targets) {
+    public record ServiceName(String id, String name, List<String> targets) {
+    }
+
+    /** How far along the way in from outside an object stands. */
+    public enum Level { ENTRANCE, GATEWAY, ROUTE, SERVICE }
+
+    /**
+     * One object on a way in from outside the cluster.
+     *
+     * @param tags    what is notable: "private", "not-exposed", "unseen", "unreadable", "missing",
+     *                "not-accepted", "outside", "closed" (no way in leads through it) and "blocked"
+     * @param details further facts, one to a line
+     * @param targets the workloads reached through it
+     * @param tier    how many gateways stand before this one, for a gateway and its routes
+     */
+    public record Gateway(String id, Level level, String kind, String name, String namespace, List<String> hosts,
+                          List<String> addresses, List<String> tags, List<String> details, List<String> targets,
+                          int tier) {
+    }
+
+    /** One way in, from "internet" to what it ends at, and what policy makes of it. */
+    public record Way(List<String> nodes, State state) {
     }
 
     public record Link(String from, String to, State state, String ports) {
@@ -68,7 +90,7 @@ public final class Views {
     }
 
     public record Focus(String id, String type, String name, String namespace, List<Neighbour> inbound,
-                        List<Neighbour> outbound, List<PolicyRef> policies) {
+                        List<Neighbour> outbound, List<PolicyRef> policies, List<Way> ways) {
     }
 
     public record Line(String effect, String ports, String text, PolicyRef policy, String rule) {
@@ -79,6 +101,7 @@ public final class Views {
     }
 
     public record Explanation(String from, String to, State state, State visible, String allowed, String limited,
-                              String blocked, String unknown, Side egress, Side ingress, List<String> notes) {
+                              String blocked, String unknown, Side egress, Side ingress, List<String> notes,
+                              List<String> path) {
     }
 }

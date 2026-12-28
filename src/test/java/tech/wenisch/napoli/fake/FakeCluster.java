@@ -16,21 +16,31 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Enough of the Kubernetes API to sign in to, read, and change policies, served from a YAML file
  * over plain HTTP. Token "demo" may do everything; token "team-shop" may only read the namespace
- * shop and write its policies, but not delete them.
+ * shop and write its policies, but not delete them; token "no-routing" may read everything but
+ * Services and what publishes them.
  */
 public class FakeCluster implements AutoCloseable {
 
-    private static final Map<String, String> PLURALS = Map.of(
-            "Namespace", "namespaces", "Pod", "pods", "Service", "services", "Node", "nodes",
-            "Ingress", "ingresses", "NetworkPolicy", "networkpolicies", "EndpointSlice", "endpointslices");
+    private static final Map<String, String> PLURALS = Map.ofEntries(
+            Map.entry("Namespace", "namespaces"), Map.entry("Pod", "pods"), Map.entry("Service", "services"),
+            Map.entry("Node", "nodes"), Map.entry("Ingress", "ingresses"),
+            Map.entry("IngressClass", "ingressclasses"), Map.entry("NetworkPolicy", "networkpolicies"),
+            Map.entry("EndpointSlice", "endpointslices"), Map.entry("Gateway", "gateways"),
+            Map.entry("GatewayClass", "gatewayclasses"), Map.entry("HTTPRoute", "httproutes"),
+            Map.entry("TCPRoute", "tcproutes"));
+
+    /** What the token "no-routing" may not read: everything a way in is made of, except pods. */
+    private static final Set<String> ROUTING = Set.of("services", "ingresses", "gateways", "httproutes", "tcproutes");
 
     private final HttpServer server;
     private final List<JsonNode> objects = new ArrayList<>();
@@ -66,7 +76,8 @@ public class FakeCluster implements AutoCloseable {
         String query = exchange.getRequestURI().getRawQuery();
         requests.add(exchange.getRequestMethod() + " " + path + (query != null && query.contains("dryRun") ? " (dry run)" : ""));
         String user = "Bearer demo".equals(authorization) ? "demo-admin"
-                : "Bearer team-shop".equals(authorization) ? "shop-developer" : null;
+                : "Bearer team-shop".equals(authorization) ? "shop-developer"
+                : "Bearer no-routing".equals(authorization) ? "policy-reader" : null;
         if (user == null) {
             send(exchange, 401, json.createObjectNode().put("message", "Unauthorized"));
             return;
@@ -89,6 +100,8 @@ public class FakeCluster implements AutoCloseable {
             send(exchange, 200, groups());
         } else if (path.matches("/apis/[^/]+/[^/]+")) {
             send(exchange, 200, resources(path.substring("/apis/".length())));
+        } else if (user.equals("policy-reader") && ROUTING.contains(path.substring(path.lastIndexOf('/') + 1))) {
+            send(exchange, 403, json.createObjectNode().put("message", "Forbidden"));
         } else {
             list(exchange, path, limited);
         }
@@ -175,19 +188,21 @@ public class FakeCluster implements AutoCloseable {
     }
 
     private ObjectNode groups() {
-        Map<String, String> groups = new TreeMap<>();
-        groups.put("networking.k8s.io", "v1");
+        Map<String, Set<String>> groups = new TreeMap<>();
+        groups.put("networking.k8s.io", new LinkedHashSet<>(List.of("v1")));
         for (JsonNode object : objects) {
             String apiVersion = object.path("apiVersion").asString();
             if (apiVersion.contains("/")) {
-                groups.put(apiVersion.split("/")[0], apiVersion.split("/")[1]);
+                groups.computeIfAbsent(apiVersion.split("/")[0], g -> new LinkedHashSet<>())
+                        .add(apiVersion.split("/")[1]);
             }
         }
         ObjectNode result = json.createObjectNode();
         ArrayNode array = result.putArray("groups");
-        groups.forEach((name, version) -> {
+        groups.forEach((name, versions) -> {
             ObjectNode group = array.addObject().put("name", name);
-            group.putArray("versions").addObject().put("version", version);
+            ArrayNode listed = group.putArray("versions");
+            versions.forEach(v -> listed.addObject().put("version", v));
         });
         return result;
     }

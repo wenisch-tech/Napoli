@@ -26,6 +26,11 @@ public class SnapshotBuilder {
     private final List<Endpoint> endpoints = new ArrayList<>();
     private final List<Route> routes = new ArrayList<>();
     private final Map<String, String> ingressClasses = new LinkedHashMap<>();
+    private String defaultIngressClass;
+    private final List<Gateway> gateways = new ArrayList<>();
+    private final Map<String, String> gatewayClasses = new LinkedHashMap<>();
+    private final Set<Coverage.Source> missingEverywhere = EnumSet.noneOf(Coverage.Source.class);
+    private final Map<String, Set<Coverage.Source>> missingByNamespace = new HashMap<>();
     private final List<Node> nodes = new ArrayList<>();
     private final List<PolicyObject> policies = new ArrayList<>();
     private final Set<PolicyKind> unreadableEverywhere = EnumSet.noneOf(PolicyKind.class);
@@ -64,10 +69,20 @@ public class SnapshotBuilder {
             case "/Node" -> addNode(name, item);
             case "discovery.k8s.io/EndpointSlice" -> addEndpointSlice(namespace, item);
             case "networking.k8s.io/Ingress" -> addIngress(namespace, name, item);
-            case "networking.k8s.io/IngressClass" ->
-                    ingressClasses.put(name, item.path("spec").path("controller").asString(""));
+            case "networking.k8s.io/IngressClass" -> {
+                ingressClasses.put(name, item.path("spec").path("controller").asString(""));
+                if (metadata.path("annotations").path("ingressclass.kubernetes.io/is-default-class").asString("")
+                        .equals("true")) {
+                    defaultIngressClass = name;
+                }
+            }
             case "route.openshift.io/Route" -> addOpenShiftRoute(namespace, name, item);
-            case "gateway.networking.k8s.io/HTTPRoute" -> addHttpRoute(namespace, name, item);
+            case "gateway.networking.k8s.io/Gateway" -> addGateway(namespace, name, item);
+            case "gateway.networking.k8s.io/GatewayClass" ->
+                    gatewayClasses.put(name, item.path("spec").path("controllerName").asString(""));
+            case "gateway.networking.k8s.io/HTTPRoute", "gateway.networking.k8s.io/GRPCRoute",
+                 "gateway.networking.k8s.io/TLSRoute", "gateway.networking.k8s.io/TCPRoute" ->
+                    addGatewayRoute(kind, namespace, name, item);
             case "networking.k8s.io/NetworkPolicy" -> addPolicy(PolicyKind.NETWORK_POLICY, apiVersion, namespace, name, item);
             case "policy.networking.k8s.io/AdminNetworkPolicy" ->
                     addPolicy(PolicyKind.ADMIN_NETWORK_POLICY, apiVersion, "", name, item);
@@ -110,6 +125,16 @@ public class SnapshotBuilder {
         return this;
     }
 
+    public synchronized SnapshotBuilder missing(Coverage.Source source) {
+        missingEverywhere.add(source);
+        return this;
+    }
+
+    public synchronized SnapshotBuilder missing(Coverage.Source source, String namespace) {
+        missingByNamespace.computeIfAbsent(namespace, n -> EnumSet.noneOf(Coverage.Source.class)).add(source);
+        return this;
+    }
+
     public synchronized SnapshotBuilder apiGroup(String group) {
         apiGroups.add(group);
         return this;
@@ -132,8 +157,10 @@ public class SnapshotBuilder {
         services.sort(java.util.Comparator.comparing(Service::namespace).thenComparing(Service::name));
         return new ClusterSnapshot(
                 new LinkedHashMap<>(namespaces), List.copyOf(pods), List.copyOf(services), List.copyOf(endpoints),
-                List.copyOf(routes), Map.copyOf(ingressClasses), List.copyOf(nodes), List.copyOf(policies),
-                new Coverage(Set.copyOf(unreadableEverywhere), Map.copyOf(unreadableByNamespace), restrictedNamespaces),
+                List.copyOf(routes), Map.copyOf(ingressClasses), defaultIngressClass, List.copyOf(gateways),
+                Map.copyOf(gatewayClasses), List.copyOf(nodes), List.copyOf(policies),
+                new Coverage(Set.copyOf(unreadableEverywhere), Map.copyOf(unreadableByNamespace), restrictedNamespaces,
+                        Set.copyOf(missingEverywhere), Map.copyOf(missingByNamespace)),
                 cni != null ? cni : detectCni(), List.copyOf(warnings), Instant.now());
     }
 
@@ -204,7 +231,8 @@ public class SnapshotBuilder {
                 Protocol protocol = Protocol.parse(port.path("protocol").asString(null));
                 if (protocol != null) {
                     ports.add(new ContainerPort(port.path("name").asString(null),
-                            port.path("containerPort").asInt(), protocol));
+                            port.path("containerPort").asInt(), protocol,
+                            port.hasNonNull("hostPort") ? port.path("hostPort").asInt() : null));
                 }
             }
         }
@@ -306,26 +334,35 @@ public class SnapshotBuilder {
         String via = spec.path("ingressClassName").asString(
                 item.path("metadata").path("annotations").path("kubernetes.io/ingress.class").asString(null));
         List<String> hosts = new ArrayList<>();
+        List<String> paths = new ArrayList<>();
         List<Route.Backend> backends = new ArrayList<>();
-        ingressBackend(namespace, spec.path("defaultBackend"), backends);
+        ingressBackend(namespace, spec.path("defaultBackend"), "everything else", backends, paths);
         for (JsonNode rule : spec.path("rules")) {
             if (rule.hasNonNull("host")) {
                 hosts.add(rule.path("host").asString());
             }
             for (JsonNode path : rule.path("http").path("paths")) {
-                ingressBackend(namespace, path.path("backend"), backends);
+                ingressBackend(namespace, path.path("backend"),
+                        rule.path("host").asString("") + path.path("path").asString("/"), backends, paths);
             }
         }
-        routes.add(new Route("Ingress", namespace, name, via, List.copyOf(hosts),
-                backends.stream().distinct().toList()));
+        List<String> addresses = new ArrayList<>();
+        for (JsonNode at : item.path("status").path("loadBalancer").path("ingress")) {
+            addresses.add(at.hasNonNull("ip") ? at.path("ip").asString() : at.path("hostname").asString());
+        }
+        routes.add(new Route("Ingress", namespace, name,
+                via == null ? List.of() : List.of(new Route.Parent(null, via, true)), List.copyOf(hosts),
+                List.copyOf(paths), List.copyOf(addresses), backends.stream().distinct().toList()));
     }
 
-    private void ingressBackend(String namespace, JsonNode backend, List<Route.Backend> target) {
+    private void ingressBackend(String namespace, JsonNode backend, String match, List<Route.Backend> target,
+                                List<String> paths) {
         JsonNode service = backend.path("service");
         if (service.hasNonNull("name")) {
             JsonNode port = service.path("port");
-            target.add(new Route.Backend(namespace, service.path("name").asString(), port.hasNonNull("number")
-                    ? port.path("number").asString() : port.path("name").asString(null)));
+            String to = port.hasNonNull("number") ? port.path("number").asString() : port.path("name").asString(null);
+            target.add(new Route.Backend(namespace, service.path("name").asString(), to));
+            paths.add(match + " to " + service.path("name").asString() + (to == null ? "" : ":" + to));
         }
     }
 
@@ -334,38 +371,92 @@ public class SnapshotBuilder {
         String port = spec.path("port").hasNonNull("targetPort")
                 ? spec.path("port").path("targetPort").asString() : null;
         List<Route.Backend> backends = new ArrayList<>();
+        List<String> paths = new ArrayList<>();
         List<JsonNode> targets = new ArrayList<>();
         targets.add(spec.path("to"));
         spec.path("alternateBackends").forEach(targets::add);
         for (JsonNode to : targets) {
             if (to.hasNonNull("name")) {
                 backends.add(new Route.Backend(namespace, to.path("name").asString(), port));
+                paths.add(spec.path("host").asString("") + spec.path("path").asString("/") + " to "
+                        + to.path("name").asString());
             }
         }
-        routes.add(new Route("Route", namespace, name, "openshift-router",
-                spec.hasNonNull("host") ? List.of(spec.path("host").asString()) : List.of(), List.copyOf(backends)));
+        List<Route.Parent> parents = new ArrayList<>();
+        for (JsonNode router : item.path("status").path("ingress")) {
+            parents.add(new Route.Parent(null, router.path("routerName").asString("default"),
+                    !refused(router.path("conditions"), "Admitted")));
+        }
+        if (parents.isEmpty()) {
+            parents.add(new Route.Parent(null, "default", true));
+        }
+        routes.add(new Route("Route", namespace, name, List.copyOf(parents),
+                spec.hasNonNull("host") ? List.of(spec.path("host").asString()) : List.of(), List.copyOf(paths),
+                List.of(), List.copyOf(backends)));
     }
 
-    private void addHttpRoute(String namespace, String name, JsonNode item) {
+    private void addGateway(String namespace, String name, JsonNode item) {
         JsonNode spec = item.path("spec");
-        String via = null;
+        List<Gateway.Listener> listeners = new ArrayList<>();
+        for (JsonNode listener : spec.path("listeners")) {
+            listeners.add(new Gateway.Listener(listener.path("name").asString(""), listener.path("port").asInt(),
+                    listener.path("protocol").asString(""), listener.path("hostname").asString(null)));
+        }
+        List<String> addresses = new ArrayList<>();
+        item.path("status").path("addresses").forEach(a -> addresses.add(a.path("value").asString()));
+        gateways.add(new Gateway(namespace, name, spec.path("gatewayClassName").asString(""),
+                List.copyOf(listeners), List.copyOf(addresses)));
+    }
+
+    private void addGatewayRoute(String kind, String namespace, String name, JsonNode item) {
+        JsonNode spec = item.path("spec");
+        List<Route.Parent> parents = new ArrayList<>();
         for (JsonNode parent : spec.path("parentRefs")) {
-            via = parent.path("namespace").asString(namespace) + "/" + parent.path("name").asString("");
-            break;
+            // A route may attach to a Service instead, inside a mesh; that is no way in from outside.
+            if (!parent.path("kind").asString("Gateway").equals("Gateway")) {
+                continue;
+            }
+            String parentNamespace = parent.path("namespace").asString(namespace);
+            String parentName = parent.path("name").asString("");
+            boolean accepted = item.path("status").path("parents").valueStream().noneMatch(status -> {
+                JsonNode of = status.path("parentRef");
+                return of.path("name").asString("").equals(parentName)
+                        && of.path("namespace").asString(namespace).equals(parentNamespace)
+                        && refused(status.path("conditions"), "Accepted");
+            });
+            Route.Parent found = new Route.Parent(parentNamespace, parentName, accepted);
+            if (!parents.contains(found)) {
+                parents.add(found);
+            }
+        }
+        if (parents.isEmpty()) {
+            return;
         }
         List<String> hosts = new ArrayList<>();
         spec.path("hostnames").forEach(h -> hosts.add(h.asString()));
+        List<String> paths = new ArrayList<>();
         List<Route.Backend> backends = new ArrayList<>();
         for (JsonNode rule : spec.path("rules")) {
+            String match = rule.path("matches").valueStream()
+                    .map(m -> m.path("path").path("value").asString(""))
+                    .filter(v -> !v.isEmpty()).findFirst().orElse("");
             for (JsonNode ref : rule.path("backendRefs")) {
                 if (ref.path("kind").asString("Service").equals("Service")) {
-                    backends.add(new Route.Backend(ref.path("namespace").asString(namespace),
-                            ref.path("name").asString(), ref.path("port").asString(null)));
+                    Route.Backend backend = new Route.Backend(ref.path("namespace").asString(namespace),
+                            ref.path("name").asString(), ref.path("port").asString(null));
+                    backends.add(backend);
+                    paths.add((match.isEmpty() ? "" : match + " ") + "to " + backend.service()
+                            + (backend.port() == null ? "" : ":" + backend.port()));
                 }
             }
         }
-        routes.add(new Route("HTTPRoute", namespace, name, via, List.copyOf(hosts),
-                backends.stream().distinct().toList()));
+        routes.add(new Route(kind, namespace, name, List.copyOf(parents), List.copyOf(hosts),
+                paths.stream().distinct().toList(), List.of(), backends.stream().distinct().toList()));
+    }
+
+    private static boolean refused(JsonNode conditions, String type) {
+        return conditions.valueStream().anyMatch(c -> c.path("type").asString("").equals(type)
+                && c.path("status").asString("").equals("False"));
     }
 
     private void addPolicy(PolicyKind kind, String apiVersion, String namespace, String name, JsonNode item) {
