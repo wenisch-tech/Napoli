@@ -13,7 +13,7 @@
 
     <groupId>tech.wenisch</groupId>
     <artifactId>napoli</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.0.2</version>
     <name>napoli</name>
     <description>See and shape network traffic in Kubernetes and OpenShift clusters</description>
 

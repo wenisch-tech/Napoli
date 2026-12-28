@@ -2,8 +2,8 @@ apiVersion: v2
 name: napoli
 description: See and shape network traffic in Kubernetes and OpenShift
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.0.2
+appVersion: "0.0.2"
 keywords:
   - kubernetes
   - openshift
